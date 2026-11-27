@@ -297,25 +297,22 @@ if [[ $DO_BUILD -eq 1 ]]; then
     echo "  building on the Pi (clean configure + -j2 per the build contract; ~20-30 min)..."
     if ssh "${SSH_OPTS[@]}" "$PI_HOST" \
         "cd /opt/magic_dingus_box/magic_dingus_box_cpp && mv build build.prev.\$(date +%s) 2>/dev/null ; mkdir build && cd build && cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_MEDIA_BROWSER=ON -DBUILD_TESTS=OFF .. && make -j2" 2>&1 | tail -4 | sed 's/^/    /'; then
-        # A zero exit from make is not proof the change is IN the binary --
-        # a stale object or a skipped rebuild both exit 0. Assert on content.
-        # `|| true` INSIDE the remote command, not `|| echo 0` outside it:
-        # grep -c prints "0" AND exits 1 on zero matches, so the outer
-        # fallback appended a second line ("0\n0") and the -ge below then
-        # blew up in arithmetic context instead of comparing.
-        n=$(ssh "${SSH_OPTS[@]}" "$PI_HOST" \
-            "strings /opt/magic_dingus_box/magic_dingus_box_cpp/build/magic_dingus_box_cpp 2>/dev/null | grep -c 'is the phone remote' || true" 2>/dev/null)
-        n="${n:-0}"
-        if [[ "${n:-0}" -ge 2 ]]; then
-            echo -e "  ${GREEN}OK${NC}      binary contains the phone-remote skip (both paths)"
+        # The primary and multiplayer paths now share one physical-pad
+        # inventory. Check the clean detector object for its exclusion and
+        # the linked kiosk for that inventory, independent of log wording.
+        if ssh "${SSH_OPTS[@]}" "$PI_HOST" \
+            "cd /opt/magic_dingus_box/magic_dingus_box_cpp/build &&
+             strings CMakeFiles/magic_dingus_box_cpp.dir/src/retroarch/controller_detector.cpp.o | grep -Fx 'MagicDingus Phone Remote' >/dev/null &&
+             nm -C magic_dingus_box_cpp | grep -F ' T retroarch::detect_connected_controllers(' >/dev/null"; then
+            echo -e "  ${GREEN}OK${NC}      kiosk links the physical-controller inventory with the phone-remote exclusion"
         else
-            echo -e "  ${RED}FAILED${NC}  binary does NOT contain the skip (found ${n}, want 2)"; FAILED=1
+            echo -e "  ${RED}FAILED${NC}  controller inventory or phone-remote exclusion missing"; FAILED=1
         fi
     else
         echo -e "  ${RED}BUILD FAILED${NC}"; FAILED=1
     fi
 else
-    echo -e "  ${YELLOW}SKIPPED${NC} rebuild (--no-build) — the image will NOT have the controller fix"
+    echo -e "  ${YELLOW}SKIPPED${NC} rebuild (--no-build) — verify the installed kiosk binary separately"
 fi
 
 echo
