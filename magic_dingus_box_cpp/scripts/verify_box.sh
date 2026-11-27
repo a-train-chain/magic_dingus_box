@@ -386,11 +386,22 @@ pa() {
         pactl "$@"
     fi
 }
+# Some vc4 drivers expose ELD only as an ALSA PCM byte control. The
+# upper nibble of byte 5 is the number of short audio descriptors.
+hdmi_card_has_audio() {
+    local card="$1"
+    if [[ -r "$card/eld#0" ]]; then
+        awk '$1 == "sad_count" && $2 > 0 { found=1 } END { exit !found }' "$card/eld#0"
+    else
+        LC_ALL=C amixer -c "${card##*/}" cget 'iface=PCM,name=ELD' 2>/dev/null |
+            awk -F, '/: values=0x/ && $6 ~ /^0x[1-9a-fA-F][[:xdigit:]]$/ { found=1 } END { exit !found }'
+    fi
+}
 TV_PORTS=0
-for eld in /proc/asound/vc4hdmi*/eld#0; do
-    [[ -r "$eld" ]] || continue
-    n="$(awk '$1=="sad_count"{print $2}' "$eld")"
-    [[ "${n:-0}" -gt 0 ]] && TV_PORTS=$((TV_PORTS+1))
+for card in /proc/asound/vc4hdmi*; do
+    if [[ -d "$card" ]] && hdmi_card_has_audio "$card"; then
+        TV_PORTS=$((TV_PORTS+1))
+    fi
 done
 SINKS="$(pa list short sinks 2>/dev/null || true)"
 HDMI_SINKS="$(grep -ci hdmi <<<"$SINKS" || true)"
