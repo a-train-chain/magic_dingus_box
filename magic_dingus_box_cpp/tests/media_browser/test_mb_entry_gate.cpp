@@ -108,8 +108,8 @@ TEST_CASE("blocked-display row label matches OWNER_GUIDE section 10",
 TEST_CASE("Movies startup gives an estimate and a bounded fallback", "[mb_entry_gate]") {
     using namespace std::chrono_literals;
     using media_browser::movies_startup_estimate;
-    CHECK(movies_startup_estimate(0s) == "About 20–40 seconds left");
-    CHECK(movies_startup_estimate(12s) == "About 8–28 seconds left");
+    CHECK(movies_startup_estimate(0s) == "About 10–40 seconds left");
+    CHECK(movies_startup_estimate(12s) == "Usually within 28s");
     CHECK(movies_startup_estimate(20s) == "Usually within 20s");
     CHECK(movies_startup_estimate(40s).find("Browse opens in 50s") != std::string::npos);
     CHECK(movies_startup_estimate(91s).find("Browse opens in 0s") != std::string::npos);

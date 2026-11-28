@@ -268,7 +268,7 @@ void MediaBrowserHost::draw_movies_startup(int width, int height) {
     centered(sonarr_configured_ ? movie + "   /   " + tv : movie,
              height / 2 - 6, 20, theme.fg);
     centered(movies_startup_estimate(std::chrono::seconds{elapsed}),
-             height / 2 + 36, 18, theme.dim);
+             height / 2 + 36, 20, theme.fg);
     centered("Press Select to browse now", height - 90, 16, theme.dim);
 }
 
