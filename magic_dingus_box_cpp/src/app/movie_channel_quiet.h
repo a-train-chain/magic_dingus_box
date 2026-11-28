@@ -28,6 +28,13 @@ public:
         }
         return Cmd::None;
     }
+    // Movies needs the library services immediately, even during the surfing grace.
+    bool release_for_movies() {
+        const bool was_claimed = claimed_;
+        claimed_ = false;
+        stopped_at_.reset();
+        return was_claimed;
+    }
     bool claimed() const { return claimed_; }
     // The session is over; its owner releases the claim itself.
     void reset() { claimed_ = false; stopped_at_.reset(); }

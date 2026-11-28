@@ -521,6 +521,7 @@ public:
     // until proven guilty"; it's much smaller than the previous
     // "guilty until proven innocent" window.
     std::atomic<bool> media_browser_vpn_healthy{true};
+    std::atomic<bool> movie_channel_quiet_active{false}; // includes channel-surf grace
 
     // Is the external movie drive mounted at STORAGE_ROOT? Refreshed
     // whenever the settings menu opens. When false the Movies row shows

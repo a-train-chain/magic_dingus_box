@@ -64,3 +64,18 @@ TEST_CASE("movie-channel grace spans channel surfing and expires exactly at 120 
     CHECK_FALSE(q.claimed());
     CHECK(q.tick(true, 171) == Cmd::Claim);
 }
+
+TEST_CASE("entering Movies releases an active or lingering channel claim immediately", "[movie_channel_quiet]") {
+    app::MovieChannelQuiet q;
+    using Cmd = app::MovieChannelQuiet::Cmd;
+    CHECK_FALSE(q.release_for_movies());
+    REQUIRE(q.tick(true, 1) == Cmd::Claim);
+    CHECK(q.release_for_movies());
+    CHECK_FALSE(q.claimed());
+    REQUIRE(q.tick(true, 3) == Cmd::Claim);
+    REQUIRE(q.tick(false, 4) == Cmd::None);
+    CHECK(q.release_for_movies());
+    CHECK(q.tick(false, 124) == Cmd::None);
+    CHECK_FALSE(q.release_for_movies());
+    CHECK(q.tick(true, 125) == Cmd::Claim);
+}

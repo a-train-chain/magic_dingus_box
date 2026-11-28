@@ -1111,7 +1111,12 @@ int main(int /* argc */, char* /* argv */[]) {
         mode,
         playlist_directory,
 #ifdef MEDIA_BROWSER_ENABLED
-        /*enter_media_browser=*/[&mb_host]() { mb_host.enter_from_settings(); },
+        /*enter_media_browser=*/[&]() {
+            if (movie_channel_quiet.release_for_movies()) {
+                movie_quiet_mode.request_resume(app::MovieQuietMode::Claimant::MovieChannel);
+            }
+            mb_host.enter_from_settings();
+        },
 #endif
     };
 
@@ -1891,6 +1896,8 @@ int main(int /* argc */, char* /* argv */[]) {
         } else if (quiet_cmd == app::MovieChannelQuiet::Cmd::Release) {
             movie_quiet_mode.request_resume(app::MovieQuietMode::Claimant::MovieChannel);
         }
+        state.movie_channel_quiet_active.store(movie_channel_quiet.claimed() &&
+                                             movie_quiet_mode.effective_full_pause());
 #endif
 
         

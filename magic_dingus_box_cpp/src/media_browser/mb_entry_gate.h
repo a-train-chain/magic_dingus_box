@@ -22,8 +22,25 @@
 // movie_drive.h / library_view.h).
 
 #include "utils/config.h"
+#include <algorithm>
+#include <chrono>
+#include <string>
 
 namespace media_browser {
+
+// Observed container cold starts normally take 20–40 seconds. After that
+// window only the time until Browse opens is known.
+inline constexpr std::chrono::seconds kMoviesStartupLimit{90};
+inline std::string movies_startup_estimate(std::chrono::seconds elapsed) {
+    const auto seconds = elapsed.count();
+    if (seconds < 20)
+        return "About " + std::to_string(20 - seconds) + "–" + std::to_string(40 - seconds) + " seconds left";
+    if (seconds < 40)
+        return "Usually within " + std::to_string(40 - seconds) + "s";
+    return "Taking longer than usual. Browse opens in " +
+        std::to_string(std::max(std::chrono::seconds::zero(), kMoviesStartupLimit - elapsed).count()) + "s";
+}
+
 
 // True when the display mode's logical canvas can host the Media
 // Browser's fixed 1280x720 layout.

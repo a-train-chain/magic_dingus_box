@@ -18,6 +18,8 @@
 #include "media_browser/library/watch_store.h"
 #include "media_browser/mb_entry_gate.h"
 #include "media_browser/media_ref.h"
+#include "media_browser/radarr/radarr_client.h"
+#include "media_browser/sonarr/sonarr_client.h"
 #include "media_browser/ui/episode_logic.h"
 #include "media_browser/ui/mb_transition.h"
 #include "platform/egl_context.h"
@@ -66,7 +68,8 @@ void flush_watch_state(media_browser::ui::PlaybackScreen& playback,
 }  // namespace
 
 MediaBrowserHost::MediaBrowserHost(Deps d)
-    : state_(d.state),
+    : radarr_(d.radarr), sonarr_(d.sonarr), sonarr_configured_(d.sonarr_configured),
+      quiet_mode_(d.movie_quiet_mode), state_(d.state),
       watch_store_(d.watch_store),
       ui_renderer_(d.renderer),
       egl_(d.egl),
@@ -201,7 +204,72 @@ void MediaBrowserHost::enter_from_settings() {
     // Always start on the Browse landing screen.
     current_mb_screen_ = media_browser::ui::Screen::Browse;
     active_mb_screen_ = &mb_browse_;
-    active_mb_screen_->enter();
+    startup_since_ = Clock::now();
+    readiness_ = {};
+    next_startup_probe_ = *startup_since_;
+    // An exit and immediate re-entry may overlap one bounded HTTP request.
+    // Drain that request without letting an earlier session open this one.
+    discard_startup_probe_ = startup_probe_.valid();
+}
+
+void MediaBrowserHost::update_movies_startup(bool browse_now) {
+    using namespace std::chrono_literals;
+    const auto now = Clock::now();
+    const bool timed_out = now - *startup_since_ >= kMoviesStartupLimit;
+    if (startup_probe_.valid() && startup_probe_.wait_for(0ms) == std::future_status::ready) {
+        try {
+            auto result = startup_probe_.get();
+            if (!discard_startup_probe_) readiness_ = result;
+        } catch (const std::exception& e) {
+            LOG_WARN("Movies readiness probe failed: {}", e.what());
+        }
+        next_startup_probe_ = discard_startup_probe_ ? now : now + 1s;
+        discard_startup_probe_ = false;
+    }
+    const bool ready = readiness_.movies && (!sonarr_configured_ || readiness_.tv);
+    if (ready || browse_now || timed_out) {
+        if (timed_out && !ready) ::ui::Toast::show("Movies opened. Library services are still unavailable.");
+        LOG_INFO("Movies startup finished in {} ms (Radarr {}, Sonarr {})",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(now - *startup_since_).count(),
+                 readiness_.movies, readiness_.tv);
+        startup_since_.reset();
+        active_mb_screen_->enter();
+        return;
+    }
+    if (!startup_probe_.valid() && now >= next_startup_probe_) {
+        next_startup_probe_ = now + 1s;
+        // A pause already running on the worker must finish and release before
+        // we trust the APIs. Poll opportunistically without blocking input.
+        if (!quiet_mode_.wait_until_idle_for(0ms)) return;
+        try {
+            startup_probe_ = std::async(std::launch::async, [this] {
+                const bool movies = radarr_.get_status().has_value();
+                const bool tv = sonarr_configured_ && sonarr_.get_status().has_value();
+                return StartupReadiness{movies, tv};
+            });
+        } catch (const std::system_error& e) {
+            LOG_WARN("Movies readiness worker could not start: {}", e.what());
+        }
+    }
+}
+
+void MediaBrowserHost::draw_movies_startup(int width, int height) {
+    auto& r = ui_renderer_;
+    const auto& theme = r.mb_theme();
+    r.mb_fill_background();
+    auto centered = [&](const std::string& line, int y, int size, const ::ui::Color& color) {
+        r.mb_draw_text(line, (width - r.mb_text_width(line, size)) / 2.0f, y, size, color);
+    };
+    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+        Clock::now() - *startup_since_).count();
+    centered("Starting up", height / 2 - 62, 38, theme.fg);
+    const std::string movie = readiness_.movies ? "Movies ready" : "Starting movies";
+    const std::string tv = readiness_.tv ? "TV ready" : "Starting TV";
+    centered(sonarr_configured_ ? movie + "   /   " + tv : movie,
+             height / 2 - 6, 20, theme.fg);
+    centered(movies_startup_estimate(std::chrono::seconds{elapsed}),
+             height / 2 + 36, 18, theme.dim);
+    centered("Press Select to browse now", height - 90, 16, theme.dim);
 }
 
 // Feed the Media Browser unlock sequence detector. Chord wins over
@@ -516,6 +584,13 @@ void MediaBrowserHost::handle_input(std::vector<platform::InputEvent>& input_eve
             // the main loop still runs this frame (rendering, etc.) with
             // current_screen flipped to MainMenu.
             exit_media_browser(input_events);
+        } else if (!mb_modal_exited && startup_since_) {
+            const bool browse_now = !mb_exit_modal_.is_open() &&
+                std::any_of(input_events.begin(), input_events.end(), [](const auto& e) {
+                    return e.pressed && e.action == platform::InputAction::SELECT;
+                });
+            update_movies_startup(browse_now);
+            input_events.clear();
         } else if (!mb_modal_exited) {
         auto next = active_mb_screen_->handle_input(input_events);
         if (next == media_browser::ui::Screen::Exit) {
@@ -766,7 +841,8 @@ void MediaBrowserHost::exit_media_browser(
         flush_watch_state(mb_playback_, watch_store_, state_);
     }
     ui_renderer_.artwork_cache().resume();
-    active_mb_screen_->leave();
+    if (!startup_since_) active_mb_screen_->leave();
+    startup_since_.reset();
     mb_exit_modal_.close();
     mb_exit_modal_.clear_result();
     app::reset_main_ui_for_media_browser(state_);
@@ -785,7 +861,7 @@ void MediaBrowserHost::pump_artwork() {
 // Library, Detail, SeriesDetail when idle); the dispatcher's
 // modals keep it continuous while shown.
 bool MediaBrowserHost::wants_static_frame() const {
-    return !active_mb_screen_->wants_continuous_redraw() &&
+    return (startup_since_ || !active_mb_screen_->wants_continuous_redraw()) &&
            !mb_exit_modal_.is_open() &&
            !mb_stall_modal_.is_active();
 }
@@ -796,7 +872,14 @@ void MediaBrowserHost::add_redraw_signature(app::ContentSignature& sig,
     sig.add(static_cast<uint64_t>(current_mb_screen_));
     sig.add(mb_artwork_uploads_);
     if (screen_static) {
-        sig.add(active_mb_screen_->redraw_signature());
+        sig.add(startup_since_.has_value());
+        if (startup_since_) {
+            sig.add(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - *startup_since_).count());
+            sig.add(readiness_.movies);
+            sig.add(readiness_.tv);
+        } else {
+            sig.add(active_mb_screen_->redraw_signature());
+        }
     }
 }
 
@@ -840,7 +923,8 @@ void MediaBrowserHost::render(int fb_w, int fb_h) {
     // flushes before the CRT overlay below.
     ::ui::Renderer::BatchScope mb_batch_scope(ui_renderer_);
 
-    active_mb_screen_->render(ui_renderer_, mb_w, mb_h);
+    if (startup_since_) draw_movies_startup(mb_w, mb_h);
+    else active_mb_screen_->render(ui_renderer_, mb_w, mb_h);
 
     // "Exit Marquee?" confirm modal — rendered above the active MB
     // screen but below the wood frame and CRT effects so it reads
