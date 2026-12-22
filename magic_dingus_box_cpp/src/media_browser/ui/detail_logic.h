@@ -232,6 +232,13 @@ inline LibraryVerdict decide_library_verdict(bool library_ok,
     return {mode_for_library_match(found), found};
 }
 
+// The page once both answers are in. TMDB only decorates it: a film we have a
+// record of keeps its page (Play included) without the internet, drawn from
+// that record. Without either there is nothing to show but Retry.
+inline DetailMode detail_page_mode(bool tmdb_ok, const LibraryVerdict& v) {
+    return tmdb_ok || v.movie != nullptr ? v.mode : DetailMode::Error;
+}
+
 // What the page quietly re-asks Radarr for. Library: the whole list, until it
 // answers — nothing is confirmed yet, a page drawn from the last known list
 // included. File: this movie's record, while a download is awaited.

@@ -61,6 +61,9 @@ inline int pick_shuffle_base(int current_base, int max_base, uint32_t rand_value
 // Spec 1c "entry rule (three-way)" — what to do when the For You tab
 // activates. WaitForLibrary covers both "refresh in flight" and "no refresh
 // ever ran" (the caller kicks one off if none is in flight).
+// `library_empty` is the last KNOWN library: it only picks what to recommend
+// from, so one from before the outage (or before the restart) will do, and
+// the service states are left for a library nobody has ever seen.
 enum class ForYouEntry { UseCache, Sample, WaitForLibrary, ServiceUnavailable, EmptyLibrary };
 
 inline ForYouEntry decide_foryou_entry(bool has_cached_list,
@@ -68,10 +71,10 @@ inline ForYouEntry decide_foryou_entry(bool has_cached_list,
                                        bool library_fetch_ok,
                                        bool library_empty) {
     if (has_cached_list) return ForYouEntry::UseCache;
+    if (!library_empty) return ForYouEntry::Sample;
     if (!refresh_done_once) return ForYouEntry::WaitForLibrary;
     if (!library_fetch_ok) return ForYouEntry::ServiceUnavailable;
-    if (library_empty) return ForYouEntry::EmptyLibrary;
-    return ForYouEntry::Sample;
+    return ForYouEntry::EmptyLibrary;
 }
 
 // Replace every entry of `kind` in `dst` with the contents of `fresh`,
@@ -142,6 +145,7 @@ enum class BrowseGridState {
     RecommendationsFailed,  // For You only — every seed failed
     EmptyLibrary,           // For You only — nothing to seed from
     NoApiKey,
+    LoadFailed,             // charts only — TMDB didn't answer; retrying
     EmptyCategory,
 };
 
@@ -154,6 +158,7 @@ struct BrowseStateInputs {
     bool seeds_empty = true;        // for the ACTIVE mode
     bool foryou_failed = false;
     bool has_api_key = true;
+    bool chart_failed = false;      // the chart's last first-page load failed
 };
 
 // Ordering is the shipped ordering, preserved exactly:
@@ -161,10 +166,12 @@ struct BrowseStateInputs {
 //     and third are guarded on an empty grid (cache-first: a loaded grid
 //     survives a transient library outage);
 //   - a non-empty grid then always wins;
-//   - then Loading, then the no-key message, then the generic empty state.
+//   - then Loading, then the no-key message, then a failed chart load, then
+//     the generic empty state (only for a list that really came back empty).
 inline BrowseGridState decide_browse_grid_state(const BrowseStateInputs& in) {
     if (in.is_foryou) {
-        if (in.grid_empty && in.lib_refresh_done_once && !in.lib_fetch_ok) {
+        if (in.grid_empty && in.seeds_empty && in.lib_refresh_done_once &&
+            !in.lib_fetch_ok) {
             return BrowseGridState::LibraryUnavailable;
         }
         if (in.foryou_failed) return BrowseGridState::RecommendationsFailed;
@@ -176,6 +183,7 @@ inline BrowseGridState decide_browse_grid_state(const BrowseStateInputs& in) {
     if (!in.grid_empty) return BrowseGridState::Grid;
     if (in.loading) return BrowseGridState::Loading;
     if (!in.has_api_key) return BrowseGridState::NoApiKey;
+    if (in.chart_failed && !in.is_foryou) return BrowseGridState::LoadFailed;
     return BrowseGridState::EmptyCategory;
 }
 
@@ -220,6 +228,10 @@ inline const char* browse_grid_state_message(BrowseGridState state, bool tv_mode
         case BrowseGridState::NoApiKey:
             return "No TMDB key \xE2\x80\x94 add one in the Content Manager, "
                    "Media Browser tab";
+        case BrowseGridState::LoadFailed:
+            return tv_mode
+                ? "Can't reach the show list right now \xE2\x80\x94 trying again"
+                : "Can't reach the movie list right now \xE2\x80\x94 trying again";
         case BrowseGridState::EmptyCategory:
             return tv_mode ? "No shows in this category"
                            : "No movies in this category";

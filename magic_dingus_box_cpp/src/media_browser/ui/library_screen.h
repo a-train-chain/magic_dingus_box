@@ -135,6 +135,7 @@ private:
     void run_refresh();                   // worker body (off render thread)
     void apply_pending();                 // drain on render thread
     void rebuild_view();                  // Apply current filter + sort to library_.
+    void rebuild_entries();               // entries_ from library_/tv_library_, then the view.
     static FileState classify(const Movie& m);
     static bool is_1080p_quality(const std::string& q);
 
@@ -214,16 +215,17 @@ private:
     // written by apply_pending(), both on the render thread.
     struct PendingResult {
         std::vector<Movie>  library;
-        std::vector<Series> tv_library;   // empty when sonarr_ null or down
+        std::vector<Series> tv_library;   // empty when sonarr_ is null
         std::unordered_set<MediaRef> downloading;  // movie + tv refs
         std::unordered_set<MediaRef> stuck;
         std::unordered_set<MediaRef> importing;
-        bool sonarr_ok = false;
-        // Radarr answered the library read (`library` is real). False =>
-        // apply_pending keeps the previous library_.
+        bool sonarr_ok = false;           // false => tv_library is the last known one
+        bool sonarr_queue_ok = false;     // the TV badge refs are real
+        // Radarr answered the library read. False => `library` is the last
+        // known one, possibly empty.
         bool radarr_ok = false;
         // ...and the queue read too, so the movie badge refs are real.
-        // False => carry_forward_movie_refs keeps the previous movie refs.
+        // False => carry_forward_refs keeps the previous movie refs.
         bool radarr_queue_ok = false;
     };
     std::mutex            pending_mtx_;

@@ -567,11 +567,11 @@ void SettingsMenuManager::open() {
                 menu_items_.emplace_back("Movies (drive not connected)", MenuSection::INFO,
                                          "Connect the movie drive, then restart");
                 break;
-            case media_browser::MoviesRowState::HiddenTunnelDown:
-                // Layer 1+2 pass, Layer 3 fail: hide entirely. Toast (fired
-                // in main.cpp) is the user-visible signal; no row rendered
-                // here so operators can immediately see the feature has
-                // degraded rather than a misleading "click here" entry.
+            case media_browser::MoviesRowState::TunnelDown:
+                // Layer 1+2 pass, Layer 3 fail: downloads wait, but the
+                // library is on the drive and still plays.
+                menu_items_.emplace_back("Movies", MenuSection::MEDIA_BROWSER,
+                                         media_browser::kMoviesTunnelDownSublabel);
                 break;
             case media_browser::MoviesRowState::Ready:
                 // All layers pass — render Media Browser entry.

@@ -15,6 +15,7 @@
 // same strings, same clamps, same precedence.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -338,6 +339,50 @@ inline BrowseEnter decide_browse_enter(bool loaded, BrowseCategory cat,
     return BrowseEnter::None;
 }
 
+// Retry a failed chart while it is on screen, rather than leaving it until
+// the next tab change. Each attempt already has TmdbClient's own three tries.
+inline constexpr std::chrono::seconds kChartRetryInterval{10};
+
+inline bool chart_retry_due(bool failed, bool fetching, bool has_api_key,
+                            std::chrono::steady_clock::duration since_attempt) {
+    return failed && !fetching && has_api_key && since_attempt >= kChartRetryInterval;
+}
+
+// Likewise the active mode's library: Radarr and Sonarr take 20-40 s to come
+// back after a FullPause film, and enter() used to be the only refresh.
+inline constexpr std::chrono::seconds kLibraryRetryInterval{5};
+
+inline bool library_retry_due(bool refresh_done_once, bool answered, bool configured,
+                              std::chrono::steady_clock::duration since_request) {
+    return refresh_done_once && !answered && configured &&
+           since_request >= kLibraryRetryInterval;
+}
+
+// Whether a library result should start For You's sample. waiting = the tab
+// opened before any library was known. Otherwise only an ANSWER for the
+// active mode may, and only for an empty tab with nothing running or just
+// failed: "no answer" arrives every 5 s during an outage, and each used to
+// cost another eight-seed sample.
+inline bool foryou_samples_on_refresh(bool waiting, bool answered, bool grid_empty,
+                                      bool sample_running, bool sample_failed) {
+    if (waiting) return true;
+    return answered && grid_empty && !sample_running && !sample_failed;
+}
+
+// Where the cursor goes when a refreshed list replaces the one on screen: the
+// same title if it is still there, else the same place.
+inline int cursor_after_swap(const std::vector<TmdbSearchHit>& grid,
+                             const std::optional<MediaRef>& under_cursor,
+                             int cursor) {
+    if (grid.empty()) return 0;
+    if (under_cursor) {
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            if (media_ref_of(grid[i]) == *under_cursor) return static_cast<int>(i);
+        }
+    }
+    return std::clamp(cursor, 0, static_cast<int>(grid.size()) - 1);
+}
+
 // ---------- Library refresh ----------
 
 struct MovieLibraryRefs {
@@ -405,6 +450,18 @@ inline const char* browse_service_warning(bool lib_refresh_done_once, bool lib_o
     return "Radarr offline \xE2\x80\x94 in-library hiding may be stale";
 }
 
+// The one line above the grid. An old list on screen outranks the service
+// line: it is the whole grid, not a detail of it.
+inline const char* browse_status_line(bool chart_failed, BrowseGridState state,
+                                      bool tv_mode, const char* service_warning) {
+    if (chart_failed && state == BrowseGridState::Grid) {
+        return tv_mode
+            ? "Can't reach the show list \xE2\x80\x94 showing the last one, trying again"
+            : "Can't reach the movie list \xE2\x80\x94 showing the last one, trying again";
+    }
+    return service_warning;
+}
+
 // The color of browse_grid_state_message's line: the three failure states
 // warn, the rest are dim.
 inline MbTone browse_grid_state_tone(BrowseGridState state) {
@@ -412,6 +469,7 @@ inline MbTone browse_grid_state_tone(BrowseGridState state) {
         case BrowseGridState::LibraryUnavailable:
         case BrowseGridState::RecommendationsFailed:
         case BrowseGridState::NoApiKey:
+        case BrowseGridState::LoadFailed:
             return MbTone::Highlight2;
         case BrowseGridState::Grid:
         case BrowseGridState::Loading:

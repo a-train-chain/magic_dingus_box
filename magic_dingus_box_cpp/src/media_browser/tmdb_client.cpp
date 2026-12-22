@@ -1,5 +1,6 @@
 #include "media_browser/tmdb_client.h"
 #include "media_browser/http/http_request.h"
+#include "media_browser/saved_lists.h"
 
 #include <curl/curl.h>
 #include <json/json.h>
@@ -246,14 +247,40 @@ std::optional<TmdbMovieDetail> TmdbClient::get_movie(int tmdb_id) {
     return parse_movie_detail(body);
 }
 
+namespace {
+const char* saved_chart_key(MediaKind kind, TmdbChart chart) {
+    const bool popular = chart == TmdbChart::Popular;
+    if (kind == MediaKind::Tv) {
+        return popular ? SavedLists::kPopularShows : SavedLists::kTopRatedShows;
+    }
+    return popular ? SavedLists::kPopularMovies : SavedLists::kTopRatedMovies;
+}
+}  // namespace
+
+TmdbList TmdbClient::fetch_chart(const std::string& url, int page,
+                                 MediaKind kind, TmdbChart chart) {
+    auto body = http_get(url);
+    if (body.empty()) return {};  // ok=false — network/HTTP failure
+    TmdbList list = kind == MediaKind::Tv ? parse_tv_list(body) : parse_list(body);
+    if (saved_lists_ != nullptr && page == 1 && list.ok && !list.hits.empty()) {
+        saved_lists_->save(saved_chart_key(kind, chart), std::move(body));
+    }
+    return list;
+}
+
+TmdbList TmdbClient::saved_chart(MediaKind kind, TmdbChart chart) const {
+    if (saved_lists_ == nullptr) return {};
+    const std::string body = saved_lists_->get(saved_chart_key(kind, chart));
+    if (body.empty()) return {};
+    return kind == MediaKind::Tv ? parse_tv_list(body) : parse_list(body);
+}
+
 TmdbList TmdbClient::get_popular(int page) {
     std::ostringstream url;
     url << kApiBase << "/movie/popular?api_key=" << api_key_
         << "&include_adult=false"
         << "&page=" << page;
-    auto body = http_get(url.str());
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_list(body);
+    return fetch_chart(url.str(), page, MediaKind::Movie, TmdbChart::Popular);
 }
 
 TmdbList TmdbClient::get_now_playing(int page) {
@@ -271,9 +298,7 @@ TmdbList TmdbClient::get_top_rated(int page) {
     url << kApiBase << "/movie/top_rated?api_key=" << api_key_
         << "&include_adult=false"
         << "&page=" << page;
-    auto body = http_get(url.str());
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_list(body);
+    return fetch_chart(url.str(), page, MediaKind::Movie, TmdbChart::TopRated);
 }
 
 TmdbList TmdbClient::get_upcoming(int page) {
@@ -329,15 +354,13 @@ std::string TmdbClient::build_tv_list_url(const std::string& api_key,
 }
 
 TmdbList TmdbClient::get_tv_popular(int page) {
-    auto body = http_get(build_tv_list_url(api_key_, "/tv/popular", page));
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_tv_list(body);
+    return fetch_chart(build_tv_list_url(api_key_, "/tv/popular", page), page,
+                       MediaKind::Tv, TmdbChart::Popular);
 }
 
 TmdbList TmdbClient::get_tv_top_rated(int page) {
-    auto body = http_get(build_tv_list_url(api_key_, "/tv/top_rated", page));
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_tv_list(body);
+    return fetch_chart(build_tv_list_url(api_key_, "/tv/top_rated", page), page,
+                       MediaKind::Tv, TmdbChart::TopRated);
 }
 
 TmdbList TmdbClient::get_tv_recommendations(int tmdb_id, int page) {

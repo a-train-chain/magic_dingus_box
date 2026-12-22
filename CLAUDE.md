@@ -755,6 +755,28 @@ The exact qBit ownership journal, `.services`, `.services.claims` and their
 and restores the source's committed journals, while new clones discard them.
 The existing TMDB metadata network privacy note still applies below.
 
+### When a service doesn't answer
+
+Radarr and Sonarr are stopped for every FullPause film and unreachable while
+the VPN is down; TMDB needs the internet. **An empty screen may only ever mean
+"empty"**, never "no answer":
+
+- `media_browser/saved_lists.{h,cpp}` keeps the last good body of Radarr's and
+  Sonarr's library and the first page of the four charts, in memory and in
+  `data/media_browser.db.saved-<key>.json`. The name is deliberate: every
+  updater, deploy, clone and first-boot script already keeps or wipes
+  `media_browser.db*`. `get_library_checked()` still reports a failure as a
+  failure; `last_known_library()` / `saved_chart()` are the explicit fallback.
+- **Library** starts from the last known lists and keeps each service's last
+  good one while that service is down, with a line saying it may be old.
+- **Detail** opens an owned film at once from its library record, Play
+  included; TMDB only decorates it (`detail_page_mode`).
+- **Marquee** puts the saved chart up at once and refreshes behind it, keeping
+  the cursor on its title. A failed load is `LoadFailed` ("trying again"), not
+  "No movies in this category", and retries every 10 s; a library that didn't
+  answer is re-asked every 5 s.
+- Not covered: TV episodes. SeriesDetail needs Sonarr's episode list to play.
+
 ### Playback hardware notes
 
 - **Pi 4**: `v4l2h264dec` (hardware H.264) is rank-promoted and used by default
@@ -1240,8 +1262,10 @@ by three independent layers:
 3. **Tunnel healthy** — Radarr `/ping` reachable on
    `localhost:7878`. Polled every 10s by the kiosk's
    `VpnHealthMonitor`; three consecutive failures (~30s) flips the
-   in-memory flag and hides MB entries with a "tunnel down" toast.
-   Recovery is silent on the first successful poll.
+   in-memory flag and shows a "VPN down" toast. The Movies row stays and
+   opens (`MoviesRowState::TunnelDown`): the films are on the drive. It
+   used to be hidden, which read as "my movies are gone". Recovery is
+   silent on the first successful poll.
 
 All four torrent-ecosystem services (Prowlarr, Radarr, Byparr,
 qBittorrent) share Gluetun's network namespace. When Gluetun is
