@@ -164,7 +164,15 @@ LibraryScreen::LibraryScreen(RadarrClient& radarr, SonarrClient* sonarr,
                              library::WatchStore* watch_store,
                              ::app::AppState& state)
     : radarr_(radarr), sonarr_(sonarr), watch_store_(watch_store),
-      state_(state) {}
+      state_(state) {
+    // Start from the last library each service gave, this run or an earlier
+    // one: the films are on the drive whether or not anything answers.
+    library_ = *radarr_.last_known_library();
+    if (sonarr_) tv_library_ = *sonarr_->last_known_library();
+    if (library_.empty() && tv_library_.empty()) return;
+    loaded_ = true;
+    rebuild_entries();
+}
 
 LibraryScreen::~LibraryScreen() {
     // Join the async refresh worker so a thread mid-CURL can't outlive
@@ -333,7 +341,10 @@ void LibraryScreen::run_refresh() {
         }
     }
     r.radarr_ok = movie_list_cache_valid_ && !list_failed;
-    if (r.radarr_ok) r.library = movie_list_cache_;  // COPY: the cache stays
+    // No answer: the newest list any screen has had, which may be newer than
+    // this one's (and is there when this one never had any).
+    r.library = r.radarr_ok ? movie_list_cache_  // COPY: the cache stays
+                            : *radarr_.last_known_library();
     r.radarr_queue_ok = r.radarr_ok && queue.has_value();
 
     if (r.radarr_queue_ok) {
@@ -366,8 +377,8 @@ void LibraryScreen::run_refresh() {
         // get_library_checked(), NOT get_library(): Sonarr rides Gluetun's
         // netns, so a routine re-link can fail this call mid-refresh, and
         // {} must not read as "the user's shows all vanished". nullopt →
-        // sonarr_ok stays false: TV entries are absent this cycle and
-        // render() shows the warning line; movies are unaffected.
+        // sonarr_ok stays false: the newest list any screen has had stands in
+        // and render() shows the warning line; movies are unaffected.
         if (auto tv_checked = sonarr_->get_library_checked()) {
             r.tv_library = std::move(*tv_checked);
             r.sonarr_ok = true;
@@ -380,24 +391,27 @@ void LibraryScreen::run_refresh() {
             // DOWNLOADING. A nullopt queue is treated as empty: the
             // library answered, so the grid still shows; only the
             // badge/inclusion signal for in-flight grabs is missing this
-            // cycle.
+            // cycle, and apply_pending carries the previous ones over.
             std::unordered_map<int, int> sonarr_to_tmdb;
             sonarr_to_tmdb.reserve(r.tv_library.size());
             for (const auto& s : r.tv_library) {
                 if (s.tmdb_id > 0) sonarr_to_tmdb[s.sonarr_id] = s.tmdb_id;
             }
             if (auto tv_queue = sonarr_->get_queue_checked()) {
+                r.sonarr_queue_ok = true;
                 for (const auto& qi : *tv_queue) {
                     auto it = sonarr_to_tmdb.find(qi.series_id);
                     if (it == sonarr_to_tmdb.end()) continue;
                     r.downloading.insert(MediaRef{MediaKind::Tv, it->second});
                 }
             }
+        } else {
+            r.tv_library = *sonarr_->last_known_library();
         }
     } else {
         // No Sonarr configured (keyless box holding the mock): an empty TV
         // library is the genuine answer, not an outage — no warning line.
-        r.sonarr_ok = true;
+        r.sonarr_ok = r.sonarr_queue_ok = true;
     }
 
     {
@@ -423,22 +437,26 @@ void LibraryScreen::apply_pending() {
     // LibraryEntry* into entries_, and rebuild_view() reads
     // state_.display_settings and mutates grid_cursor_/scroll_row_ — so
     // all four containers are swapped+rebuilt atomically on one thread.
-    // Movies: replaced only when Radarr answered — otherwise the LAST GOOD
-    // list stays (render() says Radarr is offline), never an empty one.
-    // Movie badge refs follow the same rule via carry_forward_movie_refs;
-    // TV refs always follow this cycle (Sonarr's own policy, above).
-    if (r.radarr_ok) library_ = std::move(r.library);
-    radarr_ok_        = r.radarr_ok;
-    tv_library_       = std::move(r.tv_library);
-    downloading_refs_ = carry_forward_movie_refs(
-        std::move(r.downloading), downloading_refs_, r.radarr_queue_ok);
-    stuck_refs_       = carry_forward_movie_refs(
-        std::move(r.stuck), stuck_refs_, r.radarr_queue_ok);
-    importing_refs_   = carry_forward_movie_refs(
-        std::move(r.importing), importing_refs_, r.radarr_queue_ok);
-    sonarr_ok_        = r.sonarr_ok;
+    // Each list is its service's answer, or the last good one when there was
+    // none (render() says it may be old). "Nothing known" never clears it.
+    // Badge refs follow the same rule, per service, via carry_forward_refs.
+    if (r.radarr_ok || !r.library.empty())    library_    = std::move(r.library);
+    if (r.sonarr_ok || !r.tv_library.empty()) tv_library_ = std::move(r.tv_library);
+    radarr_ok_ = r.radarr_ok;
+    sonarr_ok_ = r.sonarr_ok;
+    const auto keep = [&r](std::unordered_set<MediaRef>& refs,
+                           std::unordered_set<MediaRef>&& fresh) {
+        refs = carry_forward_refs(std::move(fresh), refs, r.radarr_queue_ok,
+                                  r.sonarr_queue_ok);
+    };
+    keep(downloading_refs_, std::move(r.downloading));
+    keep(stuck_refs_, std::move(r.stuck));
+    keep(importing_refs_, std::move(r.importing));
     loaded_ = true;
+    rebuild_entries();
+}
 
+void LibraryScreen::rebuild_entries() {
     // Watch data is read HERE, at drain time on the render thread —
     // WatchStore is main/render-thread-only by construction, so the worker
     // in run_refresh() must never touch it. Null/degraded store → empty
@@ -807,27 +825,14 @@ void LibraryScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
                    static_cast<float>(stats_y + 14),
                    14, th.dim);
 
-    // Sonarr-offline warning line (queue_screen idiom: accent-colored
-    // sub-line, drawn only when Sonarr was configured but didn't answer
-    // the last library fetch). TV entries are simply ABSENT that cycle —
-    // this line is what keeps that from reading as "my shows vanished".
-    // Right-aligned on the stats row so the layout below never shifts.
-    // Drawn before the empty-state early-returns on purpose: a
-    // movies-empty box mid-outage still needs the explanation.
-    //
-    // The Radarr half joins it on the same row: on a failed read the movie
-    // grid keeps its LAST GOOD list (never an empty one), and this line is
-    // what says those tiles may be out of date. One combined string when
-    // both are down, so the two never overprint each other.
-    const bool tv_down = sonarr_ && !sonarr_ok_;
-    const bool movies_down = loaded_ && !radarr_ok_;
-    if (tv_down || movies_down) {
-        const std::string warn_text =
-            tv_down && movies_down
-                ? "Radarr + Sonarr offline \xE2\x80\x94 TV hidden, movies "
-                  "may be stale"
-            : tv_down ? "Sonarr offline \xE2\x80\x94 TV shows hidden"
-                      : "Radarr offline \xE2\x80\x94 movies may be out of date";
+    // Outage line (queue_screen idiom: accent-colored sub-line). The grid
+    // keeps each service's LAST GOOD list, and this is what says so.
+    // Right-aligned on the stats row so the layout below never shifts, and
+    // drawn before the empty-state early-returns on purpose: an empty grid
+    // mid-outage still needs the explanation.
+    if (const char* offline = library_offline_line(
+            loaded_ && !radarr_ok_, sonarr_ != nullptr && !sonarr_ok_)) {
+        const std::string warn_text = offline;
         const int warn_w = r.mb_text_width(warn_text, 14);
         r.mb_draw_text(warn_text,
                        static_cast<float>(screen_w - chrome::kSafeInset_px

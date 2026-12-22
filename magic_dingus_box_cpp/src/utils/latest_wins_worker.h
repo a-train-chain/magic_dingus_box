@@ -16,8 +16,8 @@
 // Users: app::StatusWriter (kiosk_status.json), app::SettingsPersistence
 // (settings.json), app::TextQueueDrainer (the phone keyboard queue).
 //
-// THREADING: submit(), take_failure(), busy(), flush*() and the destructor
-// belong to ONE owner thread. Jobs run on the worker thread, one at a
+// THREADING: take_failure(), busy(), flush*() and the destructor belong to
+// ONE owner thread; submit() may come from several (media_browser::SavedLists). Jobs run on the worker thread, one at a
 // time, in submission order.
 
 #include <chrono>

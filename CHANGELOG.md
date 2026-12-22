@@ -97,6 +97,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 AM; manually chosen programmes finish whole.
 
 ### Fixed
+- **Movies no longer looks empty when something is offline.** With no
+  internet, the VPN down or the movie service still starting, screens said
+  there were no movies, or Movies vanished from the menu. Now:
+  - The Marquee shows the last list it had straight away, refreshes it, and
+    keeps trying by itself if it can't.
+  - Movies stays in the menu when the VPN is down.
+  - A movie you own opens with Play even without the internet.
+  - TV shows stay in the Library while their service restarts.
 - **Removing a movie no longer deletes other movies' downloads.** Remove
   asked for one movie's download history, got everyone's, and deleted the
   torrents of the last couple of dozen downloads along with the right one.

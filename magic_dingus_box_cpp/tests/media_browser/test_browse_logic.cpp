@@ -60,8 +60,13 @@ TEST_CASE("decide_foryou_entry three-way rule", "[browse_logic]") {
     // Cached list always wins — activation never refetches (spec 1c).
     CHECK(decide_foryou_entry(true, true, true, false) == ForYouEntry::UseCache);
     CHECK(decide_foryou_entry(true, false, false, true) == ForYouEntry::UseCache);
-    // No refresh completed yet → wait (caller shows Loading + kicks a refresh).
-    CHECK(decide_foryou_entry(false, false, false, false) == ForYouEntry::WaitForLibrary);
+    // No refresh completed yet and nothing known → wait (caller shows
+    // Loading + kicks a refresh).
+    CHECK(decide_foryou_entry(false, false, false, true) == ForYouEntry::WaitForLibrary);
+    // The seeds only pick what to recommend FROM, so the last known library
+    // will do: before the first refresh, and while the service is down.
+    CHECK(decide_foryou_entry(false, false, false, false) == ForYouEntry::Sample);
+    CHECK(decide_foryou_entry(false, true, false, false) == ForYouEntry::Sample);
     // Refresh done but library GET failed → service state, NOT the teach message.
     CHECK(decide_foryou_entry(false, true, false, true) == ForYouEntry::ServiceUnavailable);
     // Refresh done, fetch ok, genuinely empty → teach message.
@@ -182,7 +187,14 @@ TEST_CASE("grid state: For You blocks on its library only when empty",
     in.is_foryou = true;
     in.grid_empty = true;
     in.lib_fetch_ok = false;
+    in.seeds_empty = true;
     CHECK(decide_browse_grid_state(in) == BrowseGridState::LibraryUnavailable);
+    // With a known library to sample from, a down service blocks nothing.
+    in.seeds_empty = false;
+    in.loading = true;
+    CHECK(decide_browse_grid_state(in) == BrowseGridState::Loading);
+    in.loading = false;
+    in.seeds_empty = true;
     // A chart tab in the same state is NOT blocked — it is TMDB-sourced.
     in.is_foryou = false;
     CHECK(decide_browse_grid_state(in) == BrowseGridState::EmptyCategory);
@@ -211,7 +223,9 @@ TEST_CASE("grid state: For You failure and empty-library precedence",
     // The resolver checks LibraryUnavailable first, so it wins here.
     in.grid_empty = true;
     in.lib_fetch_ok = false;
+    in.seeds_empty = true;
     CHECK(decide_browse_grid_state(in) == BrowseGridState::LibraryUnavailable);
+    in.seeds_empty = false;
     in.grid_empty = false;
     in.lib_fetch_ok = true;
 
@@ -236,6 +250,37 @@ TEST_CASE("grid state: chart-tab loading / no-key / empty precedence",
     CHECK(decide_browse_grid_state(in) == BrowseGridState::NoApiKey);
     in.has_api_key = true;
     CHECK(decide_browse_grid_state(in) == BrowseGridState::EmptyCategory);
+}
+
+TEST_CASE("grid state: a list that failed to load is not an empty category",
+          "[browse_logic]") {
+    // "No movies in this category" was what the Marquee said with no
+    // internet, and it stayed until the owner changed tabs.
+    using media_browser::ui::browse_grid_state_message;
+    using media_browser::ui::BrowseGridState;
+    using media_browser::ui::decide_browse_grid_state;
+    auto in = chart_inputs();
+    in.grid_empty = true;
+    in.chart_failed = true;
+    CHECK(decide_browse_grid_state(in) == BrowseGridState::LoadFailed);
+    in.loading = true;                 // the first attempt is still running
+    CHECK(decide_browse_grid_state(in) == BrowseGridState::Loading);
+    in.loading = false;
+    in.has_api_key = false;            // the actionable cause wins
+    CHECK(decide_browse_grid_state(in) == BrowseGridState::NoApiKey);
+    in.has_api_key = true;
+    in.grid_empty = false;             // a saved list on screen wins
+    CHECK(decide_browse_grid_state(in) == BrowseGridState::Grid);
+    in.grid_empty = true;
+    in.is_foryou = true;               // For You has its own failure states
+    CHECK(decide_browse_grid_state(in) != BrowseGridState::LoadFailed);
+
+    CHECK(std::string(browse_grid_state_message(BrowseGridState::LoadFailed,
+                                                false, true)) ==
+          "Can't reach the movie list right now \xE2\x80\x94 trying again");
+    CHECK(std::string(browse_grid_state_message(BrowseGridState::LoadFailed,
+                                                true, true)) ==
+          "Can't reach the show list right now \xE2\x80\x94 trying again");
 }
 
 // --- browse_grid_state_message ---------------------------------------------

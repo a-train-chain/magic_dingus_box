@@ -143,7 +143,11 @@ void DetailScreen::enter() {
     // movie-change still triggers a fresh fetch. do_retry() and the
     // post-add path call fetch() directly, bypassing this short-circuit
     // when they explicitly want a reload.
-    const bool have_loaded_data = detail_has_loaded_data(mode_);
+    //
+    // A page drawn without TMDB (no internet at the time) does refetch: it
+    // comes up at once from the library record, so nobody waits on it.
+    const bool have_loaded_data =
+        detail_has_loaded_data(mode_) && tmdb_detail_.has_value();
     if (!needs_refresh_ && have_loaded_data) {
         spdlog::info("[DetailScreen] enter: reusing cached data for tmdb_id={}",
                      tmdb_id_);
@@ -213,7 +217,20 @@ void DetailScreen::fetch() {
         return;
     }
 
-    mode_ = Mode::Loading;
+    // A film the last known library holds opens at once, Play included, from
+    // its library record; TMDB fills in the rest when (and if) it answers.
+    // The page is not confirmed yet, so the library poll re-asks.
+    const auto last_known = radarr_.last_known_library();
+    const LibraryVerdict known =
+        decide_library_verdict(false, {}, *last_known, tmdb_id_);
+    library_answered_ = false;
+    if (known.movie != nullptr) {
+        movie_ = *known.movie;
+        mode_ = known.mode;
+        last_library_poll_at_ = std::chrono::steady_clock::now();
+    } else {
+        mode_ = Mode::Loading;
+    }
     rebuild_buttons();
     const uint64_t my_gen = tmdb_current_gen_.fetch_add(1) + 1;
     spdlog::info("[DetailScreen] fetch: tmdb_id={} (gen={})",
@@ -328,14 +345,8 @@ void DetailScreen::apply_pending_detail() {
 
     // Drain into live state. Order mirrors the original sync fetch so
     // the eventual rebuild_buttons() sees a consistent mode_.
-    if (!incoming.detail_ok) {
-        // TMDB itself failed — rare. Show an error with Retry.
-        mode_ = Mode::Error;
-        rebuild_buttons();
-        spdlog::info("[DetailScreen] applied pending: TMDB failure");
-        return;
-    }
-    tmdb_detail_ = std::move(incoming.detail);
+    const bool tmdb_ok = incoming.detail_ok;
+    if (tmdb_ok) tmdb_detail_ = std::move(incoming.detail);
 
     // The Prowlarr availability check is kicked off in there too, now that
     // TMDB metadata is in.
@@ -344,18 +355,27 @@ void DetailScreen::apply_pending_detail() {
             ? std::optional<std::vector<Movie>>(std::move(incoming.library))
             : std::nullopt,
         std::move(incoming.profiles));
+    // No TMDB: a film we have a record of keeps its page, anything else is
+    // the Error page with Retry (detail_page_mode).
+    const Mode page = detail_page_mode(
+        tmdb_ok, LibraryVerdict{mode_, movie_ ? &*movie_ : nullptr});
+    if (page != mode_) {
+        mode_ = page;
+        rebuild_buttons();
+    }
     spdlog::info("[DetailScreen] applied pending: mode={} title='{}'",
                  static_cast<int>(mode_),
-                 tmdb_detail_.has_value() ? tmdb_detail_->title : "");
+                 tmdb_ok ? tmdb_detail_->title : "(TMDB didn't answer)");
 }
 
 void DetailScreen::apply_library_verdict(
         std::optional<std::vector<Movie>> library,
         std::vector<QualityProfile> profiles) {
     static const std::vector<Movie> kNoLibrary;
+    const auto last_known = radarr_.last_known_library();
     const LibraryVerdict v = decide_library_verdict(
         library.has_value(), library ? *library : kNoLibrary,
-        last_known_library_, tmdb_id_);
+        *last_known, tmdb_id_);
     mode_ = v.mode;
     movie_.reset();
     if (v.movie != nullptr) {
@@ -379,8 +399,6 @@ void DetailScreen::apply_library_verdict(
     }
 
     library_answered_ = library.has_value();
-    // v.movie points into `library` or last_known_library_: done with it.
-    if (library.has_value()) last_known_library_ = std::move(*library);
     // An empty list is a failed read (Radarr always has a profile), and Add
     // needs one: keep the previous.
     if (!profiles.empty()) profiles_ = std::move(profiles);
@@ -983,16 +1001,6 @@ Screen DetailScreen::drain_remove_result() {
     if (!remove_done_.exchange(false, std::memory_order_acq_rel)) {
         return Screen::Detail;
     }
-    if (remove_ok_) {
-        // Gone from Radarr, so gone from the fallback list too, whichever
-        // movie is on screen now.
-        last_known_library_.erase(
-            std::remove_if(last_known_library_.begin(), last_known_library_.end(),
-                           [this](const Movie& m) {
-                               return m.radarr_id == remove_radarr_id_;
-                           }),
-            last_known_library_.end());
-    }
     const RemoveDrain drain =
         decide_remove_drain(remove_ok_, tmdb_id_, remove_tmdb_id_);
     if (drain == RemoveDrain::Failed) {
@@ -1084,7 +1092,15 @@ DetailScreen::PlayTarget DetailScreen::get_play_target() const {
             pt.director = d.directors[0];
         }
     } else {
-        pt.tmdb_id = tmdb_id_;  // at least carry the id for the prefetch
+        // Play pressed before TMDB answered, or without the internet: the
+        // library record knows everything but the cast.
+        const Movie& m = *movie_;
+        pt.tmdb_id     = tmdb_id_;
+        pt.year        = m.year;
+        pt.runtime_min = m.runtime_minutes;
+        pt.synopsis    = m.overview;
+        pt.poster_url  = m.poster_url;
+        pt.genres      = join_genres(m.genres, 3);
     }
 
     // Watch-state handoff (Task 4). Identity is ALWAYS engaged for a
