@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/movie_channel_quiet.h"
 #include "app/movie_quiet_mode.h"
 #include "media_browser/sonarr/sonarr_types.h"  // EpisodeInfo (stored by value)
 #include "media_browser/ui/episode_logic.h"
@@ -66,9 +67,10 @@ public:
                    ::media_browser::RadarrClient& radarr);
 
     // The contention guard's executor (owned by main.cpp, outlives this
-    // screen). enter() requests a pause in the per-session mode; leave()
-    // requests the matching resume only if enter() requested a pause. Both
-    // return immediately — the qBit round-trips and the docker stop/start
+    // screen). enter() requests a pause in the per-session mode and leave()
+    // the matching resume; in between, update() resumes during a long pause
+    // and pauses again on play (quiet_hold_). All of them return
+    // immediately — the qBit round-trips and the docker stop/start
     // script run on the executor's worker, never on the render thread.
     void set_quiet_mode(app::MovieQuietMode* quiet) { quiet_ = quiet; }
 
@@ -201,9 +203,13 @@ private:
     // (alt-limits engaged by us / torrents paused by us / containers
     // stopped by us) live on its worker — see app::MovieQuietMode::Consent.
     app::MovieQuietMode*          quiet_ = nullptr;
-    // True when this session's enter() requested a pause, so leave()
-    // requests the resume exactly once and only then.
-    bool quiet_requested_ = false;
+    // Whether this session holds the stack quiet right now. Claimed by
+    // enter(), released after ten minutes paused (or on an end card), claimed
+    // again when the film plays on, reset by leave().
+    app::MovieChannelQuiet quiet_hold_{app::MovieChannelQuiet::kPausedFilmGraceS};
+    void tick_quiet_hold(bool playing);  // claims / releases as it decides
+    void claim_quiet();
+    void release_quiet();
     void refresh_quiet_policy();
 
     std::string movie_title_;
@@ -293,35 +299,45 @@ private:
     std::string quickadd_toast_;   // worker → render, ordered by quickadd_done_
 
     // WORKER thread. The add itself, shared by the immediate and the
-    // deferred path: quality-profile pick + add_movie. Returns the outcome
-    // phrase ("Added — searching", "Already in library", ...).
-    std::string run_quick_add(int tmdb_id);
+    // deferred path: quality-profile pick + add_movie. toast = the outcome
+    // phrase ("Added — searching", "Already in library", ...); settled =
+    // Radarr has the film now, so there is nothing left to try.
+    struct QuickAddOutcome {
+        bool settled = false;
+        std::string toast;
+    };
+    QuickAddOutcome run_quick_add(int tmdb_id);
+    // Any thread. True = Radarr is stopped (a FullPause claim) or the kiosk
+    // is stopping: an add now can only fail.
+    bool adds_held() const;
 
     // Deferred quick-add (FullPause sessions). FullPause STOPS the Radarr
     // container for the whole movie, so an add fired during playback could
     // only burn its timeouts and say "Couldn't add". Such a press is queued
-    // instead ("Will add after the movie"); leave() hands the session's
-    // queue to deferred_add_worker_, which waits on a ServiceGate (the
-    // MovieQuietMode resume, then Radarr answering) and then adds each
-    // film, reporting through the thread-safe ::ui::Toast::post because the
-    // outcome lands after this screen stops receiving update() ticks.
+    // instead ("Will add after the movie"); release_quiet() (leave(), or a
+    // long pause) hands the session's queue to deferred_add_worker_, which
+    // waits on a ServiceGate (the MovieQuietMode resume, then Radarr
+    // answering) and then adds each film, reporting through the thread-safe
+    // ::ui::Toast::post because the outcome lands after this screen stops
+    // receiving update() ticks. Adds pressed after a long pause released the
+    // services take the same route: the containers need 20-40 s to answer.
     struct DeferredAdd {
         int tmdb_id = 0;
         std::string title;
     };
-    bool session_full_pause_ = false;                  // set by enter()
+    bool session_full_pause_ = false;                  // set by claim_quiet()
     std::vector<DeferredAdd> session_deferred_adds_;   // render thread
-    void start_deferred_adds();                        // render thread (leave)
+    void start_deferred_adds();                        // render thread (release_quiet)
     void run_deferred_adds();                          // worker
     std::thread deferred_add_worker_;
     std::mutex deferred_add_mtx_;
     std::vector<DeferredAdd> deferred_add_queue_;      // guarded by the mutex
     bool deferred_add_running_ = false;                // guarded by the mutex
     std::atomic<bool> shutting_down_{false};
-    // FullPause session lifecycle as the deferred worker sees it. enter()
-    // bumps the counter and raises the flag for a FullPause session;
-    // leave() lowers the flag BEFORE start_deferred_adds() takes the
-    // mutex, and the worker reads both under that mutex. Any active owner
+    // FullPause session lifecycle as the deferred worker sees it.
+    // claim_quiet() bumps the counter and raises the flag for a FullPause
+    // session; release_quiet() lowers the flag BEFORE start_deferred_adds()
+    // takes the mutex, and the worker reads both under that mutex. Any active owner
     // keeps the batch and worker alive; the aggregate gate resumes on
     // release without depending on a later PlaybackScreen::leave().
     std::atomic<bool> full_pause_session_active_{false};

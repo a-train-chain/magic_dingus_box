@@ -458,21 +458,20 @@ RadarrClient::get_movie_download_hashes(int movie_id) {
 
 std::optional<std::vector<std::string>>
 RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
-    // Radarr's /api/v3/history endpoint takes movieId as a filter and
-    // returns events newest-first. We pull a generous pageSize because
-    // grabbed/imported/failed events for a single movie can pile up
-    // when the user re-grabs (e.g. cancelled the wrong release once
-    // and re-added). 50 entries covers any realistic re-grab chain.
-    auto resp = http_get("/api/v3/history?movieId="
-                         + std::to_string(movie_id)
-                         + "&pageSize=50");
+    // /history/movie, NOT the paged /history: the paged endpoint's filter is
+    // `movieIds`, and it silently ignores `movieId` — so until 2026-12 this
+    // returned the last 50 events of EVERY movie, and Confirm Remove deleted
+    // other movies' torrents with their data (22-24 of 24 per removal,
+    // measured on hardware). /history/movie is unpaged: a bare array of all
+    // this movie's events, newest first.
+    auto resp = http_get("/api/v3/history/movie?movieId="
+                         + std::to_string(movie_id));
     if (resp.empty()) return std::nullopt;
 
     // Parse manually rather than going through RadarrParsers — we only
     // need one specific field (downloadId) and the history shape is
     // not used elsewhere, so adding a HistoryEntry type to radarr_types
-    // would be over-engineering. The body is a paged result with
-    // {records: [...], page, totalRecords}.
+    // would be over-engineering.
     Json::CharReaderBuilder rb;
     Json::Value root;
     std::string err;
@@ -487,8 +486,7 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
     if (root.isObject() && root.isMember("records")) {
         records = &root["records"];
     } else if (root.isArray()) {
-        // Older Radarr versions return a bare array.
-        records = &root;
+        records = &root;  // what /history/movie returns
     }
     if (!records || !records->isArray()) return std::nullopt;  // unknown shape = no answer
 
@@ -500,6 +498,9 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
     out.reserve(4);  // realistically 1-2 per movie
     for (const auto& r : *records) {
         if (!r.isObject()) continue;
+        // The caller deletes these torrents WITH their data, so a record is
+        // used only when it names this movie — never on the filter's word.
+        if (r.get("movieId", 0).asInt() != movie_id) continue;
         std::string id = r.get("downloadId", "").asString();
         if (id.empty()) continue;
         // Lowercase normalize — Radarr emits uppercase hex, qBit hash
@@ -523,7 +524,8 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
 std::vector<RadarrClient::HistoryEvent>
 RadarrClient::get_history(int radarr_movie_id, int page_size) try {
     std::vector<HistoryEvent> out;
-    std::string path = "/api/v3/history?movieId=" + std::to_string(radarr_movie_id) +
+    // `movieIds`, plural: the paged endpoint silently ignores `movieId`.
+    std::string path = "/api/v3/history?movieIds=" + std::to_string(radarr_movie_id) +
                        "&pageSize=" + std::to_string(page_size) +
                        "&sortKey=date&sortDirection=descending";
     std::string resp = http_get(path);

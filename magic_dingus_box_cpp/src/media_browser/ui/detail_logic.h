@@ -38,6 +38,7 @@ enum class DetailMode {
     Loading,                // Fetching movie + profiles.
     Error,                  // Lookup failed — show Retry.
     NoTmdb,                 // tmdb_id == 0; no movie selected.
+    LibraryUnknown,         // Radarr hasn't answered; owned or not is unknown.
     NotInLibrary,           // [Add to Library]
     InLibraryNoFile,        // [Search Again] [Remove]
     InLibraryWithFile,      // [Play] [Remove]
@@ -84,6 +85,7 @@ inline std::vector<DetailButton> decide_detail_buttons(DetailMode mode,
     switch (mode) {
         case DetailMode::Loading:
         case DetailMode::NoTmdb:
+        case DetailMode::LibraryUnknown:  // Add would be a guess; see below.
             break;  // No actions available.
         case DetailMode::Error:
             b.push_back({DetailAction::Retry, "Retry"});
@@ -207,6 +209,56 @@ inline DetailMode mode_for_library_match(const Movie* found) {
                            : DetailMode::InLibraryNoFile;
 }
 
+// What the page may claim about ownership. An unanswered read is NOT "not in
+// your library": Radarr is stopped for every FullPause movie and takes
+// 20-40 s to come back, so a film opened right after one offered Add to
+// Library even when owned, and Radarr refused the add (hardware, 2026-12-21).
+// Unanswered: use the last list Radarr did give this page if it holds the
+// film, else LibraryUnknown, which offers nothing and polls until answered.
+// Absence from the OLD list proves nothing (it may have been added since).
+// `movie` points into whichever list was used; nullptr = no record.
+struct LibraryVerdict {
+    DetailMode mode = DetailMode::LibraryUnknown;
+    const Movie* movie = nullptr;
+};
+
+inline LibraryVerdict decide_library_verdict(bool library_ok,
+                                             const std::vector<Movie>& library,
+                                             const std::vector<Movie>& last_known,
+                                             int tmdb_id) {
+    const Movie* found =
+        find_movie_by_tmdb(library_ok ? library : last_known, tmdb_id);
+    if (!library_ok && found == nullptr) return {};
+    return {mode_for_library_match(found), found};
+}
+
+// What the page quietly re-asks Radarr for. Library: the whole list, until it
+// answers — nothing is confirmed yet, a page drawn from the last known list
+// included. File: this movie's record, while a download is awaited.
+// library_answered = the page's current state came from an answered read.
+enum class DetailPoll { None, Library, File };
+
+inline DetailPoll decide_detail_poll(DetailMode mode, bool library_answered) {
+    switch (mode) {
+        case DetailMode::LibraryUnknown:
+            return DetailPoll::Library;
+        case DetailMode::InLibraryNoFile:
+            return library_answered ? DetailPoll::File : DetailPoll::Library;
+        case DetailMode::InLibraryWithFile:
+            return library_answered ? DetailPoll::None : DetailPoll::Library;
+        case DetailMode::Loading:
+        case DetailMode::Error:
+        case DetailMode::NoTmdb:
+        case DetailMode::NotInLibrary:
+            break;
+    }
+    return DetailPoll::None;
+}
+
+inline int detail_poll_interval_ms(DetailPoll poll) {
+    return poll == DetailPoll::Library ? 2000 : 9000;
+}
+
 // The library poll's import probe: the FIRST queue row for this movie
 // decides — importing/importPending means the download finished and Radarr
 // is copying it into the library.
@@ -232,26 +284,37 @@ inline LibraryPollStep decide_library_poll(DetailMode mode, bool ok, bool has_mo
                           : LibraryPollStep::StillWaiting;
 }
 
-// Add worker drained: failed; succeeded for a movie no longer on screen
-// (toast only — never register a watch or navigate over the new record);
-// or succeeded here (toast, watch, refetch, go to Queue).
-enum class AddDrain { Failed, OtherMovie, Success };
+// Radarr's refusal of an add because it already holds the film: HTTP 400 with
+// a MovieExistsValidator error in the body. The page was out of date, nothing
+// went wrong.
+inline bool add_refused_as_owned(const std::string& error) {
+    return error.find("MovieExistsValidator") != std::string::npos ||
+           error.find("already been added") != std::string::npos;
+}
 
-inline AddDrain decide_add_drain(bool ok, int current_tmdb_id, int add_tmdb_id) {
-    if (!ok) return AddDrain::Failed;
+// Add worker drained: refused because the film is already owned (re-read the
+// library so the page shows it); failed; succeeded for a movie no longer on
+// screen (toast only — never register a watch or navigate over the new
+// record); or succeeded here (toast, watch, refetch, go to Queue).
+enum class AddDrain { Failed, AlreadyOwned, OtherMovie, Success };
+
+inline AddDrain decide_add_drain(bool ok, bool refused_as_owned,
+                                 int current_tmdb_id, int add_tmdb_id) {
+    if (!ok) return refused_as_owned ? AddDrain::AlreadyOwned : AddDrain::Failed;
     if (current_tmdb_id != add_tmdb_id) return AddDrain::OtherMovie;
     return AddDrain::Success;
 }
 
 // Remove worker drained: failed (banner the reason); succeeded for a movie
 // no longer on screen (leave that page alone); or removed (invalidate and
-// go to Library).
+// go to Library). By tmdb id: a page still loading, or waiting on Radarr,
+// has no library record to compare.
 enum class RemoveDrain { Failed, OtherMovie, Removed };
 
-inline RemoveDrain decide_remove_drain(bool ok, bool has_movie, int movie_radarr_id,
-                                       int remove_radarr_id) {
+inline RemoveDrain decide_remove_drain(bool ok, int current_tmdb_id,
+                                       int remove_tmdb_id) {
     if (!ok) return RemoveDrain::Failed;
-    if (has_movie && movie_radarr_id != remove_radarr_id) return RemoveDrain::OtherMovie;
+    if (current_tmdb_id != remove_tmdb_id) return RemoveDrain::OtherMovie;
     return RemoveDrain::Removed;
 }
 
@@ -497,6 +560,19 @@ inline BannerView awaiting_file_banner(bool import_in_progress, bool prerelease)
             "every 30 minutes and will auto-download when "
             "seeders appear",
             MbTone::Dim};
+}
+
+// LibraryUnknown's banner, in the same slot. The VPN health flag is itself a
+// Radarr ping, so a dead tunnel leaves the page here for as long as it lasts.
+inline BannerView library_unknown_banner(bool vpn_healthy) {
+    if (!vpn_healthy) {
+        return {"VPN TUNNEL DOWN  \xE2\x80\xA2  Can't check your library until "
+                "it reconnects \xE2\x80\x94 this page updates by itself",
+                MbTone::Highlight2};
+    }
+    return {"CHECKING YOUR LIBRARY  \xE2\x80\xA2  The movie service "
+            "hasn't answered yet \xE2\x80\x94 this page updates by itself",
+            MbTone::Accent};
 }
 
 // The imported file's duration is wildly off the expected runtime.

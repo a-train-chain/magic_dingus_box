@@ -277,3 +277,31 @@ TEST_CASE("cancellation remains prompt while a later owner holds the deferred ga
     CHECK(ft.t - start <= 3250ms);
     CHECK(pings == 1);
 }
+
+// The batch runs while a film sits on a long pause; pressing play stops
+// Radarr again under it. What was not added must survive to the next release.
+TEST_CASE("a batch keeps what it had not added when the services are claimed again", "[service_gate][deferred]") {
+    bool held = false;
+    std::vector<int> tried;
+    const auto left = mb::add_until_held(
+        std::vector<int>{1, 2, 3}, [&] { return held; },
+        [&](int id) { tried.push_back(id); held = id == 1; return true; });
+    CHECK(tried == std::vector<int>{1});       // 1 landed, then play was pressed
+    CHECK(left == std::vector<int>{2, 3});
+}
+
+TEST_CASE("an add the claim cut short is retried, not lost", "[service_gate][deferred]") {
+    const auto left = mb::add_until_held(
+        std::vector<int>{1, 2, 3}, [] { return false; },
+        [](int id) { return id != 2; });        // 2 never got an answer
+    CHECK(left == std::vector<int>{2, 3});
+}
+
+TEST_CASE("an undisturbed batch leaves nothing", "[service_gate][deferred]") {
+    std::vector<int> tried;
+    const auto left = mb::add_until_held(
+        std::vector<int>{1, 2, 3}, [] { return false; },
+        [&](int id) { tried.push_back(id); return true; });
+    CHECK(left.empty());
+    CHECK(tried == std::vector<int>{1, 2, 3});
+}
