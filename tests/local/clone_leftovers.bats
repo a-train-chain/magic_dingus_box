@@ -84,3 +84,23 @@ line_of() { grep -nF -- "$1" "$2" | head -1 | cut -d: -f1; }
     mdb_write_out "$T/index" "$T/missing"
     [ "$(cksum < "$T/index")" = "$before" ]
 }
+
+# pisim.sh push keeps the app it replaced as build/magic_dingus_box_cpp.prev.
+# On the owner's box that can be a build with the private station in it.
+@test "the replaced app next to the current one is not shipped" {
+    stop=$(line_of 'systemctl stop magic-dingus-box-cpp.service' "$PREPARE")
+    gone=$(line_of 'rm -f "${CPP_DIR}/build/magic_dingus_box_cpp.prev"' "$PREPARE")
+    fill=$(line_of 'dd if=/dev/zero of="$ZERO_FILE"' "$PREPARE")
+    [ -n "$gone" ] && [ "$stop" -lt "$gone" ] && [ "$gone" -lt "$fill" ]
+}
+
+# A dry run writes no image. It refused on a Mac without room for one, which
+# is exactly when a rehearsal is wanted: before the image drive is plugged in.
+@test "a dry run does not need room for an image" {
+    check=$(sed -n '/^FREE_GB=/,/^fi$/p' "$GI_DIR/clone_live_sd.sh" | tail -n +2)
+    [[ "$check" == *exit* ]]
+    for dry in 0 1; do
+        run bash -c "RED= NC= OUTPUT_DIR=/x FREE_GB=5 EST_OUTPUT_GB=30 DRY_RUN=$dry; $check"$'\n'"echo went-on"
+        if [ "$dry" = 1 ]; then [[ "$output" == *went-on* ]]; else [[ "$output" != *went-on* ]]; fi
+    done
+}

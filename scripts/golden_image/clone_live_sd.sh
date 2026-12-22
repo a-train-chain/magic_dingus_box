@@ -273,7 +273,7 @@ if [[ -e "$OUTPUT_PATH" && $DRY_RUN -eq 0 ]]; then
 fi
 FREE_KB=$(df -k "$OUTPUT_DIR" | awk 'NR==2 {print $4}')
 FREE_GB=$(( FREE_KB / 1024 / 1024 ))
-if [[ $FREE_GB -lt $EST_OUTPUT_GB ]]; then
+if [[ $DRY_RUN -eq 0 && $FREE_GB -lt $EST_OUTPUT_GB ]]; then
     echo -e "${RED}    Free space on $OUTPUT_DIR: ${FREE_GB} GB < estimated ${EST_OUTPUT_GB} GB needed${NC}"
     exit 1
 fi
