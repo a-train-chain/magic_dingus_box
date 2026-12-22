@@ -768,7 +768,11 @@ The 2026-10-21 capture exposed another source of remnants: an inactive legacy
 `/var/swap`. Free-space fills cannot touch allocated swap. Preparation now
 rejects active disk swap (zram is allowed), validates standard/fstab swap paths,
 and clears inactive root-filesystem swap before recreating its header with the
-same UUID and size. On Trixie `/var/swap` is not inactive even though
+same UUID and size. Two smaller gaps, found on 2026-12-22 by scanning the
+prepared card itself: ext4 holds 16 MB of free blocks back from every writer
+(`/sys/fs/ext4/<dev>/reserved_clusters`, set to 0 for the last part of the
+fill), and journald's preallocated files keep old block contents (the journal
+stays in RAM during a clone). On Trixie `/var/swap` is not inactive even though
 `/proc/swaps` lists only `/dev/zram0`: it is zram's writeback file and holds
 live memory. Preparation stops that swap before clearing the file, so the source
 has no swap until `restore_after_cloning.sh` starts it again. A failed credential
