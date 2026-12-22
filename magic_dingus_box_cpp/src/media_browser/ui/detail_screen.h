@@ -69,8 +69,8 @@ namespace media_browser::ui {
 //   - Loading: "Loading..." centered while enter() is in flight.
 //   - tmdb_id == 0 (shouldn't happen if the dispatcher handoff is correct):
 //     centered "No movie selected" message, no actions.
-//   - TMDB fetch failure: centered "Couldn't fetch movie info from TMDB"
-//     with a [Retry] button. Radarr being unreachable does NOT enter the
+//   - TMDB fetch failure: what the picked grid showed (title, year, poster),
+//     detail_error_message() and a [Retry] button. Radarr being unreachable does NOT enter the
 //     error state — DetailScreen still renders TMDB metadata, uses the last
 //     library Radarr gave it, or shows Mode::LibraryUnknown and re-asks
 //     every 2 s (decide_library_verdict).
@@ -107,9 +107,12 @@ public:
     // screen, using the selected_tmdb_id() of whichever source screen (Browse
     // / Search) produced the selection. No-op if the id matches the current
     // one — avoids clobbering in-flight state on self-transitions.
-    void set_tmdb_id(int tmdb_id) {
+    // `known` is what that screen's grid showed of it, for a page TMDB can't
+    // fill (no internet).
+    void set_tmdb_id(int tmdb_id, KnownMovie known = {}) {
         if (tmdb_id != tmdb_id_) {
             tmdb_id_ = tmdb_id;
+            known_ = std::move(known);
             needs_refresh_ = true;
         }
     }
@@ -365,6 +368,7 @@ private:
     // (render thread) respects.
     library::WatchStore* watch_ = nullptr;
     int tmdb_id_ = 0;
+    KnownMovie known_;
     bool needs_refresh_ = false;
 
     // Screen to return to on BTN2 (back). Default Browse preserves

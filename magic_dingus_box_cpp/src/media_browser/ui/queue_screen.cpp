@@ -717,7 +717,7 @@ void QueueScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
             // matching the destructive/warning idiom from Detail's
             // Confirm-Remove button.
             int sz = th.font_large_size;
-            std::string msg = "Radarr service offline";
+            std::string msg = "Movie service offline";
             int mw = r.mb_text_width(msg, sz);
             float mx = (w - static_cast<float>(mw)) / 2.0f;
             float my = body_top + body_h / 2.0f

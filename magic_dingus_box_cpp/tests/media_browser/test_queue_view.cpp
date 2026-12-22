@@ -314,7 +314,7 @@ TEST_CASE("queue view: header lines and empty state", "[queue_view]") {
     CHECK(queue_refresh_indicator(false, 45).tone == MbTone::Accent);
     CHECK(queue_refresh_indicator(false, 15).tone == MbTone::Dim);
 
-    CHECK(radarr_offline_line("timeout") == "Radarr offline " + kDash + " timeout");
+    CHECK(radarr_offline_line("timeout") == "Movie service offline " + kDash + " timeout");
     CHECK(show_sonarr_offline_line(true, false));
     CHECK_FALSE(show_sonarr_offline_line(true, true));
     CHECK(show_qbit_overlay_line(true, true, false));

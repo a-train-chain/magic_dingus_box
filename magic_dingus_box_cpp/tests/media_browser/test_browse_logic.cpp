@@ -301,11 +301,11 @@ TEST_CASE("browse_grid_state_message: mode-aware states name the right "
     CHECK(std::string(browse_grid_state_message(
               BrowseGridState::LibraryUnavailable, /*tv_mode=*/false,
               /*sonarr_configured=*/true)) ==
-          "Radarr service offline");
+          "Movie service offline");
     CHECK(std::string(browse_grid_state_message(
               BrowseGridState::LibraryUnavailable, /*tv_mode=*/true,
               /*sonarr_configured=*/true)) ==
-          "Sonarr service offline");
+          "TV service offline");
 
     CHECK(std::string(browse_grid_state_message(
               BrowseGridState::EmptyLibrary, /*tv_mode=*/false,
@@ -351,11 +351,11 @@ TEST_CASE("browse_grid_state_message: LibraryUnavailable in TV mode "
     CHECK(std::string(browse_grid_state_message(
               BrowseGridState::LibraryUnavailable, /*tv_mode=*/false,
               /*sonarr_configured=*/false)) ==
-          "Radarr service offline");
+          "Movie service offline");
     CHECK(std::string(browse_grid_state_message(
               BrowseGridState::LibraryUnavailable, /*tv_mode=*/false,
               /*sonarr_configured=*/true)) ==
-          "Radarr service offline");
+          "Movie service offline");
 }
 
 TEST_CASE("browse_grid_state_message: mode-invariant states and Grid",

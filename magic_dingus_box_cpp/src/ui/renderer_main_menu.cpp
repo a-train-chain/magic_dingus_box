@@ -1088,14 +1088,12 @@ void Renderer::render_footer(const app::AppState& state, float text_alpha, bool 
         draw_text(status, status_x, footer_baseline, theme_->font_small_size, theme_->fg, false, text_alpha);
     }
     
-    // Time display below status (elapsed / duration)
+    // Time display below status (elapsed / duration). Only with a duration: the
+    // intro leaves a position behind, which sat on the idle menu as "0:00".
     const double time_position = state.get_position();
     const double time_duration = state.get_duration();
-    if (time_position > 0 || time_duration > 0) {
-        std::string time_text = format_time(time_position);
-        if (time_duration > 0) {
-            time_text += " / " + format_time(time_duration);
-        }
+    if (time_duration > 0) {
+        std::string time_text = format_time(time_position) + " / " + format_time(time_duration);
         int time_width = body_font_manager_->get_text_width(time_text);
         float time_x = static_cast<float>(width_) - time_width - 80.0f;
         float time_baseline = footer_baseline + 18.0f;

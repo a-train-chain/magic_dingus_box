@@ -18,6 +18,7 @@
 #include "media_browser/radarr/radarr_client.h"
 #include "media_browser/sonarr/sonarr_client.h"
 #include "media_browser/tmdb_client.h"
+#include "media_browser/tmdb_image.h"
 #include "media_browser/ui/mb_filter_state.h"
 #include "media_browser/ui/mb_recs.h"
 #include "media_browser/ui/mb_ui_utils.h"
@@ -439,8 +440,8 @@ void BrowseScreen::activate_foryou() {
             // Stale-while-revalidate on ACTIVATION, not just on enter().
             // decide_foryou_entry short-circuits on the cache with no age
             // check, and the TTL was only ever evaluated in enter() — so a
-            // MODE toggle (which reaches here via reload_for_category ->
-            // load_category(ForYou) -> activate_foryou) would show a
+            // MODE toggle (which reaches here via load_category(ForYou) ->
+            // activate_foryou) would show a
             // days-old grid verbatim. The per-mode split makes that far
             // likelier, since the inactive mode's cache ages the whole time
             // the user browses the other one. Same SWR contract as enter():
@@ -643,6 +644,10 @@ void BrowseScreen::ensure_genres_loaded() {
 }
 
 void BrowseScreen::load_category(Category cat) {
+    // First, so that no caller can skip it: a tab switch and the first visit
+    // used to, and showed the unfiltered chart under an active filter until a
+    // later refresh swapped the list.
+    if (load_filtered_chart(cat)) return;
     // Async dispatch: clear the visible grid immediately (so the user
     // sees the right empty state for the new category, not stale
     // posters from the previous one), set loading_ so render shows
@@ -908,6 +913,7 @@ void BrowseScreen::reload_filter_results() {
     page_window_base_ = 1;
     shuffle_retry_base1_ = false;
     window_is_discover_ = true;
+    chart_failed_ = false;
     loading_ = true;
     tmdb_current_gen_.fetch_add(1);
     if (tv_mode()) {
@@ -932,26 +938,18 @@ void BrowseScreen::reload_filter_results() {
     spawn_page_worker(Category::Filter, /*page=*/1);
 }
 
-void BrowseScreen::reload_for_category() {
-    // Hybrid endpoint switching: when any filter is active use /discover/movie;
-    // otherwise fall back to the canonical /popular or /top_rated endpoint so
-    // the user sees TMDB's curated ranking when nothing is filtered.
-    if (is_chart_category(category_)) {
-        FilterTabKind tab = chart_filter_tab(category_);
-        FilterState fs = read_filter_state(state_.display_settings, mode(), tab);
-        if (any_filter_active(fs, tab)) {
-            // Filter active → route through /discover/movie or /discover/tv.
-            if (tv_mode()) current_tv_filter_ = build_tv_discover_filter(fs, tab);
-            else           current_filter_    = build_discover_filter(fs, tab);
-            reload_filter_results();
-            return;
-        }
-        // No filter → use the curated endpoint.
-        load_category(category_);
-        return;
-    }
-    // For other categories just reload normally.
-    load_category(category_);
+// A chart tab with a saved filter is a TMDB /discover list, not the curated
+// chart: load that and return true. Without a filter the owner sees TMDB's
+// own ranking.
+bool BrowseScreen::load_filtered_chart(Category cat) {
+    if (!is_chart_category(cat)) return false;
+    const FilterTabKind tab = chart_filter_tab(cat);
+    const FilterState fs = read_filter_state(state_.display_settings, mode(), tab);
+    if (!any_filter_active(fs, tab)) return false;
+    if (tv_mode()) current_tv_filter_ = build_tv_discover_filter(fs, tab);
+    else           current_filter_    = build_discover_filter(fs, tab);
+    reload_filter_results();
+    return true;
 }
 
 void BrowseScreen::persist_filter_state(MbMode mode_for_write, FilterTabKind tab,
@@ -974,19 +972,7 @@ void BrowseScreen::apply_mode_change() {
     // in-library hide is right for what is about to be drawn. CAS-guarded: a
     // no-op when one is in flight.
     refresh_library_async();
-    // reload_for_category(), NOT load_category(). load_category is the
-    // FILTER-BLIND entry point: it sets window_is_discover_ = false and routes
-    // to the curated /tv/popular or /popular endpoint regardless of what is
-    // persisted. Toggling into a mode that HAS active filters would then show
-    // the unfiltered chart while the overlay row and settings.json both say
-    // GENRE=Drama — and nothing self-corrects, because the overlay's commit
-    // only fires when working_ != opened_ and the toggle re-syncs both. Worse,
-    // active_chart_filters_active() would read true against a
-    // window_is_discover_ == false grid, so the next SHUFFLE or TTL
-    // revalidate would silently swap the same tab to a different result set.
-    // reload_for_category is a strict superset — it falls through to
-    // load_category(category_) for For You and for the no-filter case.
-    reload_for_category();
+    load_category(category_);
 }
 
 void BrowseScreen::do_shuffle() {
@@ -1177,10 +1163,10 @@ void BrowseScreen::apply_pending() {
             // timestamp in place — that would read as fresh and block any
             // retry for up to the full TTL — so it is cleared and the next
             // enter() sees a stale grid and revalidates.
-            if (!pp.ok && movies_.empty() && !window_is_discover_ &&
-                show_saved_chart(category_)) {
-                // A shuffle with no internet cleared the grid for nothing:
-                // back to the saved chart, which the retry refreshes.
+            if (!pp.ok && movies_.empty() && show_saved_chart(category_)) {
+                // A shuffle or a filter with no internet cleared the grid for
+                // nothing: back to the saved chart (unfiltered, but something
+                // to see), which the retry replaces with what was asked for.
                 page_window_base_ = 1;
                 more_available_ = false;
                 continue;
@@ -1364,7 +1350,7 @@ Screen BrowseScreen::handle_input(const std::vector<platform::InputEvent>& event
                 filter_overlay_.set_on_commit(
                     [this](const FilterState& fs, FilterTabKind tk2) {
                         this->persist_filter_state(this->mode(), tk2, fs);
-                        this->reload_for_category();
+                        this->load_category(category_);
                     });
                 filter_overlay_.set_on_shuffle(
                     [this](const FilterState& fs, FilterTabKind tk2) {
@@ -1449,6 +1435,9 @@ Screen BrowseScreen::handle_input(const std::vector<platform::InputEvent>& event
                 // choice is carried in the returned Screen value — the
                 // dispatcher needs no second accessor to re-derive it.
                 selected_tmdb_id_ = hit.tmdb_id;
+                selected_known_ = {hit.title,
+                                   tmdb_image_url_with_size(hit.poster_path, kTmdbGridPosterSize),
+                                   hit.year, hit.rating};
                 return browse_select_destination(hit.kind);
             }
         }

@@ -105,6 +105,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Movies stays in the menu when the VPN is down.
   - A movie you own opens with Play even without the internet.
   - TV shows stay in the Library while their service restarts.
+- **The Marquee keeps your filter.** With a filter on, switching tabs or
+  opening Movies showed the unfiltered list, and a later refresh swapped it
+  for the filtered one. The filter now applies every time.
+- **A film opened with no internet shows its title and poster** instead of
+  "Untitled" and a blank box, and messages say "Movie service" and "TV
+  service" instead of the names of the programs behind them.
 - **Removing a movie no longer deletes other movies' downloads.** Remove
   asked for one movie's download history, got everyone's, and deleted the
   torrents of the last couple of dozen downloads along with the right one.
