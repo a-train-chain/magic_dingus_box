@@ -379,12 +379,12 @@ journalctl --rotate 2>/dev/null || true
 journalctl --vacuum-time=1s 2>/dev/null || true
 echo -e "  ${RED}Cleared${NC} systemd journal"
 
-# App log
-app_log="${CONFIG_DIR}/magic_dingus_box.log"
-if [[ -f "$app_log" ]]; then
+# App log, rotated copies included (magic_dingus_box.1.log, .2.log)
+for app_log in "${CONFIG_DIR}"/magic_dingus_box*.log*; do
+    [[ -f "$app_log" ]] || continue
     rm -f "$app_log"
     echo -e "  ${RED}Removed${NC} ${app_log}"
-fi
+done
 
 # RetroArch launcher log
 ra_log="${MAGIC_HOME}/retroarch_launcher.log"
