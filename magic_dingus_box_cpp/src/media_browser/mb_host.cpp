@@ -76,7 +76,7 @@ MediaBrowserHost::MediaBrowserHost(Deps d)
       // Six screens — the host owns one instance of each.
       // sonarr_configured is exactly main.cpp's fallback-to-SonarrMockClient
       // condition — BrowseScreen needs to know it so a box that never
-      // had Sonarr set up isn't told "Sonarr service offline" (final review
+      // had Sonarr set up isn't told "TV service offline" (final review
       // Fix 1; see BrowseScreen's constructor doc comment).
       mb_browse_(d.radarr, d.sonarr, d.tmdb, d.state,
                  /*sonarr_configured=*/d.sonarr_configured),
@@ -626,10 +626,12 @@ void MediaBrowserHost::transition_to(media_browser::ui::Screen next,
     // Detail knows which movie to show.
     switch (plan.detail_id) {
         case DetailIdSource::Browse:
-            mb_detail_.set_tmdb_id(mb_browse_.selected_tmdb_id());
+            mb_detail_.set_tmdb_id(mb_browse_.selected_tmdb_id(),
+                                   mb_browse_.selected_known());
             break;
         case DetailIdSource::Search:
-            mb_detail_.set_tmdb_id(mb_search_.selected_tmdb_id());
+            mb_detail_.set_tmdb_id(mb_search_.selected_tmdb_id(),
+                                   mb_search_.selected_known());
             break;
         case DetailIdSource::LibraryMovie: {
             // Library is mixed-kind now; only movies reach

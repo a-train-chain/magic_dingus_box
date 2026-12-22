@@ -380,7 +380,7 @@ inline const char* series_detail_state_message(SeriesDetailState s) {
             return "Couldn't load series info \xE2\x80\x94 check network";
         case SeriesDetailState::NotConfigured:
             return "TV library not set up on this box";
-        case SeriesDetailState::SonarrUnreachable: return "Sonarr service offline";
+        case SeriesDetailState::SonarrUnreachable: return "TV service offline";
         case SeriesDetailState::NotInLibrary:      return nullptr;
         case SeriesDetailState::InLibrary:         return nullptr;
     }

@@ -524,7 +524,7 @@ inline QueueLineView queue_refresh_indicator(bool refreshing, long long secs_sin
 }
 
 inline std::string radarr_offline_line(const std::string& error) {
-    return "Radarr offline \xE2\x80\x94 " + error;
+    return "Movie service offline \xE2\x80\x94 " + error;
 }
 
 // Only while TV rows are on screen — with none retained, the centered empty
@@ -534,7 +534,7 @@ inline bool show_sonarr_offline_line(bool tv_unreachable, bool tv_empty) {
 }
 
 inline const char* sonarr_offline_line() {
-    return "Sonarr offline \xE2\x80\x94 TV downloads may be out of date";
+    return "TV service offline \xE2\x80\x94 TV downloads may be out of date";
 }
 
 inline bool show_qbit_overlay_line(bool overlay_failed, bool movie_queue_empty,

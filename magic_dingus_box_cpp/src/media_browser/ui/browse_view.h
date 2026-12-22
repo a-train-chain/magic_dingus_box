@@ -443,11 +443,11 @@ inline const char* browse_service_warning(bool lib_refresh_done_once, bool lib_o
     }
     if (tv_mode) {
         return sonarr_configured
-            ? "Sonarr offline \xE2\x80\x94 in-library hiding may be stale"
+            ? "TV service offline \xE2\x80\x94 shows you own may not be marked"
             : "TV library not set up \xE2\x80\x94 in-library hiding "
               "unavailable";
     }
-    return "Radarr offline \xE2\x80\x94 in-library hiding may be stale";
+    return "Movie service offline \xE2\x80\x94 movies you own may show up here";
 }
 
 // The one line above the grid. An old list on screen outranks the service
