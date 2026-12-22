@@ -524,6 +524,11 @@ if [[ -f "${BASE}/services/.env" ]]; then
         elif [[ -z "$got" ]]; then warn "${c}: docker inspect failed (container absent?)"
         else warn "${c} oom_score_adj=${got}, want ${want} — container not yet recreated (docker compose up -d)"; fi
     done
+    # Uncapped, its browser runs a 2 GB box out of memory and the TV freezes.
+    got="$(sudo -n docker inspect -f '{{.HostConfig.Memory}}:{{.HostConfig.MemorySwap}}' mdb_byparr 2>/dev/null)"
+    if [[ "$got" == "734003200:1468006400" ]]; then pass "mdb_byparr memory cap 700m (1400m with swap)"
+    elif [[ -z "$got" ]]; then warn "mdb_byparr: docker inspect failed (container absent?)"
+    else warn "mdb_byparr memory cap is '${got}', want 734003200:1468006400 — container not yet recreated (docker compose up -d)"; fi
 else
     pass "container oom_score_adj n/a (Media Browser unprovisioned)"
 fi

@@ -113,14 +113,63 @@ assert vals == ['25s'], vals
     grep -q -- '- SERVER_COUNTRIES=${VPN_COUNTRIES-}$' "$COMPOSE"
 }
 
-@test "OOM ranking: Byparr dies first, then qBittorrent; no hard mem_limits" {
-    # Measured 2026-10-03: Byparr peaks at 762 MB in a challenge, qBit's
-    # 1 GB peak is page cache — caps would break them, ranking doesn't.
+@test "OOM ranking: Byparr dies first, then qBittorrent; only Byparr is capped" {
+    # Byparr's browser ran a 2 GB Pi 5 out of memory 15 times in five days
+    # (2026-12): a GLOBAL kill, after the whole box had stalled, so the TV
+    # froze 13-33 s or was restarted by its watchdog. Capped, the kill stays
+    # in the container. memswap_limit is the TOTAL: without it Docker allows
+    # as much swap again as RAM. qBit's ~1 GB peak is page cache: no cap.
     run python3 -c "
-import yaml,sys
-s=yaml.safe_load(open('$CPP_DIR/services/docker-compose.yml'))['services']
+import yaml
+s=yaml.safe_load(open('$COMPOSE'))['services']
 assert s['byparr'].get('oom_score_adj',0) > s['qbittorrent'].get('oom_score_adj',0) > 0, 'ranking'
-assert not any('mem_limit' in v for v in s.values()), 'mem_limit present'
+assert s['byparr'].get('mem_limit') == '700m', s['byparr'].get('mem_limit')
+assert s['byparr'].get('memswap_limit') == '1400m', s['byparr'].get('memswap_limit')
+others=[n for n,v in s.items() if n != 'byparr' and ('mem_limit' in v or 'memswap_limit' in v)]
+assert not others, others
 "
     [ "$status" -eq 0 ] || { echo "$output"; false; }
+}
+
+# Runs Byparr's real entrypoint from the compose file against a fake home and
+# a fake uv. Camoufox force-loads uBlock Origin from this folder; its
+# background page is what grew to ~2 GB.
+byparr_entrypoint() {
+    python3 -c "
+import sys,yaml
+e=yaml.safe_load(open('$COMPOSE'))['services']['byparr']['entrypoint']
+assert e[:2] == ['/bin/sh','-c'], e
+sys.stdout.write(e[2].replace('\$\$','\$'))
+" > "$BATS_TEST_TMPDIR/entry.sh"
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    printf '#!/bin/sh\necho "uv $*"\n' > "$BATS_TEST_TMPDIR/bin/uv"
+    chmod +x "$BATS_TEST_TMPDIR/bin/uv"
+    HOME="$1" PATH="$BATS_TEST_TMPDIR/bin:$PATH" /bin/sh "$BATS_TEST_TMPDIR/entry.sh"
+}
+
+@test "Byparr starts with its ad blocker replaced by an add-on that runs nothing" {
+    home="$BATS_TEST_TMPDIR/home"
+    ubo="$home/.cache/camoufox/addons/UBO"
+    mkdir -p "$ubo"
+    echo '{"manifest_version":2,"name":"uBlock Origin","version":"1.69","background":{"page":"background.html"}}' > "$ubo/manifest.json"
+    run byparr_entrypoint "$home"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [ "$output" = "uv run main.py" ] || { echo "$output"; false; }
+    # Firefox refuses an add-on without these three; nothing else may be there
+    # (background, content_scripts and permissions are how one runs code).
+    python3 -c "
+import json; m=json.load(open('$ubo/manifest.json'))
+assert set(m) == {'manifest_version','name','version'}, m"
+}
+
+@test "Byparr still starts when the ad blocker's folder is absent or unwritable" {
+    run byparr_entrypoint "$BATS_TEST_TMPDIR/fresh"
+    [ "$status" -eq 0 ]
+    [ "$output" = "uv run main.py" ]
+    # Camoufox downloads the real one when the folder is missing.
+    [ -f "$BATS_TEST_TMPDIR/fresh/.cache/camoufox/addons/UBO/manifest.json" ]
+    : > "$BATS_TEST_TMPDIR/file"
+    run byparr_entrypoint "$BATS_TEST_TMPDIR/file"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"uv run main.py" ]] || { echo "$output"; false; }
 }

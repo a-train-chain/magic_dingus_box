@@ -162,6 +162,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retried on up to three starts and never repeated once done, so an
   interrupted first start can't leave the original box's data behind or
   wipe anything you have added since.
+- **The TV no longer freezes while the box looks for downloads.** Checking
+  some download sites opens a hidden browser, which could use up all the
+  box's memory: opening a movie page, or the search that runs every four
+  hours, froze the picture for up to half a minute or restarted the TV
+  app. That browser now loads much less and has a fixed memory limit. The
+  change takes effect the next time the box starts.
 - **Playback quiet mode preserves pause ownership.** Movie channels hold
   the same quiet-mode claim as Movies and games, with a 120-second grace
   after the last channel film stops. Only kiosk-owned torrents, caps and
