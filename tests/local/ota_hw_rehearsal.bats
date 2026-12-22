@@ -104,6 +104,30 @@ mkbox() {  # mkbox <root>
     [[ "$output" != *"intro.30fps.mov"* ]]
 }
 
+# The first Pi 4B run (2026-12-22) failed on both: the update merges the old
+# updater's backup of media_info.json back in and notes when, and pokes the
+# kiosk with a marker that a rolled-back v1.11.0 never reads.
+@test "manifest: a Crop choice counts, the merge note and reload markers do not" {
+    mkbox "$T/box"; d="$T/box/magic_dingus_box_cpp/data"
+    echo '{"version":1,"videos":{"media/a.mp4":{"crop":false}},"ota_backup_merged":{"merged_at":"1"}}' > "$d/media_info.json"
+    python3 "$H" manifest "$T/box" "$T/a.json"
+    echo '{"version":1,"ota_backup_merged":{"merged_at":"2"},"videos":{"media/a.mp4":{"crop":false}}}' > "$d/media_info.json"
+    echo x > "$d/media_info_reload_request"
+    python3 "$H" manifest "$T/box" "$T/b.json"
+    run python3 "$H" compare "$T/a.json" "$T/b.json"
+    echo "$output"; [ "$status" -eq 0 ]
+    echo '{"version":1,"videos":{"media/a.mp4":{"crop":true}}}' > "$d/media_info.json"
+    python3 "$H" manifest "$T/box" "$T/c.json"
+    run python3 "$H" compare "$T/b.json" "$T/c.json"
+    [ "$status" -eq 1 ] && [[ "$output" == *media_info.json* ]]
+}
+
+@test "a deploy leaves the kiosk's reload markers alone" {
+    for m in media_info_reload_request playlists_reload_request; do
+        grep -q -- "--exclude 'data/$m'" "$CPP_DIR/scripts/deploy_cpp.sh" || { echo "$m"; false; }
+    done
+}
+
 @test "compare: identical manifests pass; a changed space-named save fails and is named" {
     mkbox "$T/box"
     python3 "$H" manifest "$T/box" "$T/a.json"
