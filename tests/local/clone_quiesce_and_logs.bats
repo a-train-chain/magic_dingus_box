@@ -53,13 +53,15 @@ restore_swap() {
     cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/bash
 case "$1" in
-    show) grep -qxF "${@: -1}" "$T/loaded" && echo loaded || echo not-found ;;
+    show) if grep -qxF "${@: -1}" "$T/masked"; then echo masked
+          elif grep -qxF "${@: -1}" "$T/loaded"; then echo loaded; else echo not-found; fi ;;
+    unmask) [ "$2" = --runtime ] && : > "$T/masked" ;;
     is-active) grep -qxF "${@: -1}" "$T/active" ;;
     start) echo "$2" >> "$T/started"; [ ! -e "$T/start-fails" ] ;;
 esac
 EOF
     chmod +x "$T/bin/systemctl"
-    touch "$T/started" "$T/active" "$T/loaded"
+    touch "$T/started" "$T/active" "$T/loaded" "$T/masked"
     {
         printf 'set -euo pipefail\nlog() { printf "%%s\\n" "$*"; }\n'
         sed -n '/^# Step 2b: Swap/,/^# Step 3: Restart services/p' "$GI_DIR/restore_after_cloning.sh"
@@ -69,7 +71,7 @@ EOF
 }
 
 @test "restore turns the released swap back on, before the services" {
-    printf '%s\n' dev-zram0.swap rpi-zram-writeback.timer > "$T/loaded"
+    printf '%s\n' dev-zram0.swap rpi-zram-writeback.timer | tee "$T/loaded" > "$T/masked"
     restore_swap
     [ "$status" -eq 0 ]
     [ "$(tr '\n' ' ' < "$T/started")" = "dev-zram0.swap rpi-zram-writeback.timer " ]

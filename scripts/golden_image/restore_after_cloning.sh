@@ -263,9 +263,10 @@ fi
 # ---------------------------------------------------------------------------
 # Step 2b: Swap
 # ---------------------------------------------------------------------------
-# clone_swap_cleanup.py stopped the zram swap so it could clear /var/swap, its
-# writeback file. Back on BEFORE the containers: a 2 GB box needs it to hold
+# clone_swap_cleanup.py stopped and masked the zram swap so it could clear
+# /var/swap, its writeback file. Back on BEFORE the containers: a 2 GB box needs it to hold
 # them. Boxes without rpi-swap have neither unit.
+systemctl unmask --runtime dev-zram0.swap rpi-zram-writeback.timer &>/dev/null || true
 for _u in dev-zram0.swap rpi-zram-writeback.timer; do
     [[ "$(systemctl show -p LoadState --value "$_u" 2>/dev/null)" == loaded ]] || continue
     systemctl is-active --quiet "$_u" && continue
