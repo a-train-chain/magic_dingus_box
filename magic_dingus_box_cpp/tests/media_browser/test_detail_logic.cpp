@@ -48,6 +48,8 @@ TEST_CASE("detail: loaded-data cache test", "[detail_logic]") {
     CHECK(detail_has_loaded_data(DetailMode::NotInLibrary));
     CHECK(detail_has_loaded_data(DetailMode::InLibraryNoFile));
     CHECK(detail_has_loaded_data(DetailMode::InLibraryWithFile));
+    // TMDB answered, so re-entry keeps the page; the poll finishes the job.
+    CHECK(detail_has_loaded_data(DetailMode::LibraryUnknown));
 }
 
 TEST_CASE("detail: button row per mode", "[detail_logic]") {
@@ -143,6 +145,106 @@ TEST_CASE("detail: library match and mode", "[detail_logic]") {
     CHECK(mode_for_library_match(&lib[1]) == DetailMode::InLibraryWithFile);
 }
 
+// Radarr is stopped for a movie and takes 20-40 s to come back, so the page
+// opened right after one gets no answer. That used to read as "not in your
+// library": Add to Library on a film the owner has, and a refused add
+// (hardware, 2026-12-21: three of five adds).
+TEST_CASE("detail: an unanswered library read never offers Add",
+          "[detail_logic]") {
+    const LibraryVerdict v =
+        decide_library_verdict(/*library_ok=*/false, /*library=*/{},
+                               /*last_known=*/{}, 20);
+    CHECK(v.mode == DetailMode::LibraryUnknown);
+    CHECK(v.movie == nullptr);
+    CHECK(decide_detail_buttons(DetailMode::LibraryUnknown, false, true).empty());
+}
+
+TEST_CASE("detail: an unanswered read falls back to the last good library",
+          "[detail_logic]") {
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    LibraryVerdict v = decide_library_verdict(false, {}, last, 20);
+    CHECK(v.mode == DetailMode::InLibraryWithFile);
+    CHECK(v.movie == &last[1]);
+    v = decide_library_verdict(false, {}, last, 10);
+    CHECK(v.mode == DetailMode::InLibraryNoFile);
+    CHECK(v.movie == &last[0]);
+    // Absent from an OLD list proves nothing: it may have been added since.
+    CHECK(decide_library_verdict(false, {}, last, 30).mode ==
+          DetailMode::LibraryUnknown);
+}
+
+TEST_CASE("detail: an answered library read overrides the last good one",
+          "[detail_logic]") {
+    const std::vector<mb::Movie> fresh{movie(10, 1, true)};
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    const LibraryVerdict v = decide_library_verdict(true, fresh, last, 10);
+    CHECK(v.mode == DetailMode::InLibraryWithFile);
+    CHECK(v.movie == &fresh[0]);
+    // Radarr answered and it is not there: removed since. Add is right.
+    CHECK(decide_library_verdict(true, fresh, last, 20).mode ==
+          DetailMode::NotInLibrary);
+}
+
+TEST_CASE("detail: the page re-asks until the library answers",
+          "[detail_logic]") {
+    using P = DetailPoll;
+    using M = DetailMode;
+    CHECK(decide_detail_poll(M::LibraryUnknown, false) == P::Library);
+    // Shown from the last good list: right now, but not confirmed. A file
+    // replaced or removed since would leave the page wrong for good.
+    CHECK(decide_detail_poll(M::InLibraryWithFile, false) == P::Library);
+    CHECK(decide_detail_poll(M::InLibraryNoFile, false) == P::Library);
+    // Radarr answered: only an awaited download is still worth watching.
+    CHECK(decide_detail_poll(M::InLibraryNoFile, true) == P::File);
+    CHECK(decide_detail_poll(M::InLibraryWithFile, true) == P::None);
+    CHECK(decide_detail_poll(M::NotInLibrary, true) == P::None);
+    // A refused add puts the page back to unknown after an answered read.
+    CHECK(decide_detail_poll(M::LibraryUnknown, true) == P::Library);
+    for (bool answered : {false, true}) {
+        CHECK(decide_detail_poll(M::Loading, answered) == P::None);
+        CHECK(decide_detail_poll(M::Error, answered) == P::None);
+        CHECK(decide_detail_poll(M::NoTmdb, answered) == P::None);
+    }
+    // Quick while the page may be wrong; the old 9 s while a file is awaited.
+    CHECK(detail_poll_interval_ms(P::Library) == 2000);
+    CHECK(detail_poll_interval_ms(P::File) == 9000);
+}
+
+TEST_CASE("detail: the waiting page says so and that it updates by itself",
+          "[detail_logic]") {
+    // The health flag IS a Radarr ping, so a dead tunnel lands on this page
+    // too, and there "starting" would be a promise nobody keeps.
+    const BannerView down = library_unknown_banner(/*vpn_healthy=*/false);
+    CHECK(down.text == "VPN TUNNEL DOWN" + kBullet +
+                           "Can't check your library until it reconnects " +
+                           kDash + " this page updates by itself");
+    CHECK(down.tone == MbTone::Highlight2);
+    const BannerView b = library_unknown_banner(/*vpn_healthy=*/true);
+    CHECK(b.text == "CHECKING YOUR LIBRARY" + kBullet +
+                        "The movie service hasn't answered yet " + kDash +
+                        " this page updates by itself");
+    CHECK(b.tone == MbTone::Accent);
+}
+
+TEST_CASE("detail: a refused add for a film already owned is not a failure",
+          "[detail_logic]") {
+    // Radarr's own body, as RadarrClient reports it.
+    const std::string refused =
+        "HTTP 400: [ { \"propertyName\": \"TmdbId\", \"errorMessage\": "
+        "\"This movie has already been added\", \"errorCode\": "
+        "\"MovieExistsValidator\" } ]";
+    CHECK(add_refused_as_owned(refused));
+    CHECK_FALSE(add_refused_as_owned("HTTP 400: [ { \"errorMessage\": "
+                                     "\"Invalid Path\" } ]"));
+    CHECK_FALSE(add_refused_as_owned("curl: Timeout was reached"));
+    CHECK_FALSE(add_refused_as_owned(""));
+
+    CHECK(decide_add_drain(false, true, 5, 5) == AddDrain::AlreadyOwned);
+    CHECK(decide_add_drain(false, true, 6, 5) == AddDrain::AlreadyOwned);
+    // A successful add never reads the refusal flag.
+    CHECK(decide_add_drain(true, true, 5, 5) == AddDrain::Success);
+}
+
 TEST_CASE("detail: queue import probe — the first row for the movie decides",
           "[detail_logic]") {
     CHECK_FALSE(queue_shows_import({}, 7));
@@ -168,15 +270,16 @@ TEST_CASE("detail: library poll drain", "[detail_logic]") {
 }
 
 TEST_CASE("detail: worker drains", "[detail_logic]") {
-    CHECK(decide_add_drain(false, 5, 5) == AddDrain::Failed);
-    CHECK(decide_add_drain(true, 6, 5) == AddDrain::OtherMovie);
-    CHECK(decide_add_drain(true, 5, 5) == AddDrain::Success);
+    CHECK(decide_add_drain(false, false, 5, 5) == AddDrain::Failed);
+    CHECK(decide_add_drain(true, false, 6, 5) == AddDrain::OtherMovie);
+    CHECK(decide_add_drain(true, false, 5, 5) == AddDrain::Success);
 
-    CHECK(decide_remove_drain(false, true, 1, 1) == RemoveDrain::Failed);
-    CHECK(decide_remove_drain(true, true, 2, 1) == RemoveDrain::OtherMovie);
-    CHECK(decide_remove_drain(true, true, 1, 1) == RemoveDrain::Removed);
-    // No record on screen any more: still the removed path.
-    CHECK(decide_remove_drain(true, false, 0, 1) == RemoveDrain::Removed);
+    CHECK(decide_remove_drain(false, 5, 5) == RemoveDrain::Failed);
+    CHECK(decide_remove_drain(true, 5, 5) == RemoveDrain::Removed);
+    // Keyed on the page's film, not on its library record: a page still
+    // loading has none yet, and used to be thrown to Library by the previous
+    // film's remove.
+    CHECK(decide_remove_drain(true, 6, 5) == RemoveDrain::OtherMovie);
 
     auto v = decide_search_drain(true, true);
     CHECK(v.banner == std::optional<std::string>("Search triggered"));

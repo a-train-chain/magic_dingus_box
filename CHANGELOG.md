@@ -97,6 +97,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 AM; manually chosen programmes finish whole.
 
 ### Fixed
+- **Removing a movie no longer deletes other movies' downloads.** Remove
+  asked for one movie's download history, got everyone's, and deleted the
+  torrents of the last couple of dozen downloads along with the right one.
+  Movies already in the library kept their files, but a download still in
+  progress could be lost.
+- **A movie you own no longer offers "Add to Library".** Opening one in the
+  first moments after another movie ended, while the movie service was
+  still starting, showed it as not owned, and adding it failed. The page
+  now uses what it already knew, or says it is checking and updates itself.
+- **Backing out of a movie page before it loads no longer mixes it into the
+  next one.** The next movie could briefly show the first one's title above
+  its own Add and Remove buttons. A Remove that finishes after you have
+  moved on no longer pulls you off the page you are on.
+- **A paused movie no longer stops your downloads all night.** After ten
+  minutes on pause, downloads and the movie services start again; they stop
+  as soon as you press play.
 - **Crop settings survive going back to an older version and updating
   again.** Updating from v1.11.0 or earlier — which a box does after a
   rollback — erased every video's Crop setting, because those versions'

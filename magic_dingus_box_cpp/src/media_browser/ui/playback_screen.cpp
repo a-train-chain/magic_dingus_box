@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>  // std::system — used to call playback_services_pause.sh
+#include <iterator>
 #include <system_error>
 #include <filesystem>  // exists() guard before the in-place episode advance
 #include <spdlog/spdlog.h>
@@ -14,6 +15,7 @@
 #include "media_browser/radarr/radarr_client.h"
 #include "media_browser/service_gate.h"
 #include "media_browser/tmdb_client.h"
+#include "media_browser/ui/detail_logic.h"  // add_refused_as_owned
 #include "media_browser/ui/mb_chrome.h"
 #include "media_browser/ui/worker_pool.h"  // run_guarded
 #include "platform/input_manager.h"
@@ -228,27 +230,8 @@ void PlaybackScreen::enter() {
     // MemAvailable at this instant is below the floor (the 2026-08-11
     // zram freeze history lives in platform_profile.h). The 20-40s
     // container restart on exit is the known cost of a FullPause session.
-    if (quiet_ != nullptr && !quiet_requested_) {
-        const auto profile = state_.platform_profile;
-        quiet_->request_pause([profile] {
-            return platform::service_quiet_mode(profile, platform::read_mem_available_kib()) ==
-                       platform::ServiceQuietMode::Trickle
-                ? app::MovieQuietMode::Mode::Trickle : app::MovieQuietMode::Mode::FullPause;
-        });
-        quiet_requested_ = true;
-    }
-    // Pending selection is conservative. No worker publishes into this
-    // screen/session; each frame reads the aggregate queue's current state,
-    // so an old completion cannot overwrite a later session's policy.
-    session_full_pause_ = quiet_ && quiet_->effective_full_pause();
     session_deferred_adds_.clear();
-    if (session_full_pause_) {
-        // Tell a deferred-add worker still gating on the PREVIOUS movie's
-        // resume that Radarr is about to be stopped again (counter first:
-        // the worker treats "active" as the stronger signal).
-        full_pause_sessions_started_.fetch_add(1, std::memory_order_acq_rel);
-        full_pause_session_active_.store(true, std::memory_order_release);
-    }
+    tick_quiet_hold(/*playing=*/true);
 
     // Empty playlist_dir disables the playlist-dir-relative resolution
     // strategy in path_resolver. The path is already host-absolute (passed
@@ -357,26 +340,8 @@ void PlaybackScreen::leave() {
         deferred_toast_.clear();
     }
 
-    // Undo whatever quieting enter() did — and ONLY what it did. The
-    // resume is queued behind enter()'s pause on the MovieQuietMode worker
-    // (a resume can never overtake it; a pause that has not started yet is
-    // simply cancelled), and the worker undoes exactly what that pause
-    // reported. Non-blocking: see enter().
-    if (quiet_ != nullptr && quiet_requested_) {
-        quiet_->request_resume();
-    }
-    quiet_requested_ = false;
-
-    // Quick-adds deferred during a FullPause session run now — AFTER the
-    // resume was queued, so the gate's quiet-idle wait covers it. Never
-    // blocks: the worker waits on the gate, not this thread.
-    // Lower the session flag FIRST: start_deferred_adds() then takes the
-    // worker mutex, so a surviving worker sees this release before taking
-    // its next batch. start_deferred_adds() also starts a worker when new
-    // additions were queued and none is running.
-    full_pause_session_active_.store(false, std::memory_order_release);
-    start_deferred_adds();
-    session_full_pause_ = false;
+    release_quiet();
+    quiet_hold_.reset();
 
     // One-shot watch-state carriers die with the session. start_position_
     // must not leak into a later playback that never called
@@ -519,8 +484,11 @@ Screen PlaybackScreen::handle_input(
             // FullPause session: Radarr's container is stopped until this
             // movie ends, so an add now could only time out and say
             // "Couldn't add". Queue it for after the movie instead (see
-            // DeferredAdd in the header); leave() starts the worker.
-            if (session_full_pause_) {
+            // DeferredAdd in the header); release_quiet() starts the worker.
+            // Released by a long pause: Radarr is on its way back, so the
+            // worker starts now and its gate waits for it.
+            const bool released = quiet_ != nullptr && !quiet_hold_.claimed();
+            if (session_full_pause_ || released) {
                 const int id = film->tmdb_id;
                 const bool queued = std::any_of(
                     session_deferred_adds_.begin(),
@@ -530,7 +498,9 @@ Screen PlaybackScreen::handle_input(
                     session_deferred_adds_.push_back(
                         DeferredAdd{id, film->title});
                 }
-                overlay_.show_toast("Will add after the movie");
+                if (released) start_deferred_adds();
+                overlay_.show_toast(released ? "Adding\xe2\x80\xa6"
+                                             : "Will add after the movie");
                 return Screen::Playback;
             }
 
@@ -551,7 +521,7 @@ Screen PlaybackScreen::handle_input(
                 quickadd_worker_ = std::thread([this, add_tmdb_id]() {
                     std::string toast;
                     run_guarded("playback quick-add", [&] {
-                        toast = run_quick_add(add_tmdb_id);
+                        toast = run_quick_add(add_tmdb_id).toast;
                     });
                     if (toast.empty())
                         toast = "Couldn\xe2\x80\x99t add \xe2\x80\x94 try again";
@@ -659,8 +629,70 @@ Screen PlaybackScreen::handle_input(
     return Screen::Playback;
 }
 
+void PlaybackScreen::tick_quiet_hold(bool playing) {
+    if (quiet_ == nullptr) return;
+    const double now_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    switch (quiet_hold_.tick(playing, now_s)) {
+        case app::MovieChannelQuiet::Cmd::Claim:
+            claim_quiet();
+            break;
+        case app::MovieChannelQuiet::Cmd::Release:
+            spdlog::info("[playback] not playing for {:.0f} min: downloads and "
+                         "services resume until the film plays on",
+                         app::MovieChannelQuiet::kPausedFilmGraceS / 60.0);
+            release_quiet();
+            break;
+        case app::MovieChannelQuiet::Cmd::None:
+            break;
+    }
+}
+
+// The mode is picked on the worker, from the memory measured at that moment:
+// see enter().
+void PlaybackScreen::claim_quiet() {
+    const auto profile = state_.platform_profile;
+    quiet_->request_pause([profile] {
+        return platform::service_quiet_mode(profile, platform::read_mem_available_kib()) ==
+                   platform::ServiceQuietMode::Trickle
+            ? app::MovieQuietMode::Mode::Trickle : app::MovieQuietMode::Mode::FullPause;
+    });
+    // Pending selection is conservative. No worker publishes into this
+    // screen/session; each frame reads the aggregate queue's current state,
+    // so an old completion cannot overwrite a later session's policy.
+    session_full_pause_ = quiet_->effective_full_pause();
+    if (session_full_pause_) {
+        // Tell a deferred-add worker still gating on an EARLIER resume that
+        // Radarr is about to be stopped again (counter first: the worker
+        // treats "active" as the stronger signal).
+        full_pause_sessions_started_.fetch_add(1, std::memory_order_acq_rel);
+        full_pause_session_active_.store(true, std::memory_order_release);
+    }
+}
+
+// Undo whatever quieting claim_quiet() did — and ONLY what it did. The
+// resume is queued behind the pause on the MovieQuietMode worker (a resume
+// can never overtake it; a pause that has not started yet is simply
+// cancelled), and the worker undoes exactly what that pause reported.
+// Harmless without a claim: request_resume ignores it. Non-blocking: see
+// enter().
+void PlaybackScreen::release_quiet() {
+    if (quiet_ != nullptr) quiet_->request_resume();
+
+    // Quick-adds deferred during a FullPause session run now — AFTER the
+    // resume was queued, so the gate's quiet-idle wait covers it. Never
+    // blocks: the worker waits on the gate, not this thread.
+    // Lower the session flag FIRST: start_deferred_adds() then takes the
+    // worker mutex, so a surviving worker sees this release before taking
+    // its next batch. start_deferred_adds() also starts a worker when new
+    // additions were queued and none is running.
+    full_pause_session_active_.store(false, std::memory_order_release);
+    start_deferred_adds();
+    session_full_pause_ = false;
+}
+
 void PlaybackScreen::refresh_quiet_policy() {
-    if (!quiet_requested_ || !quiet_) return;
+    if (!quiet_hold_.claimed() || !quiet_) return;
     const bool full = quiet_->effective_full_pause();
     if (full && !session_full_pause_)
         full_pause_sessions_started_.fetch_add(1, std::memory_order_acq_rel);
@@ -669,6 +701,9 @@ void PlaybackScreen::refresh_quiet_policy() {
 }
 
 void PlaybackScreen::update() {
+    // eos_latched_ covers a season-end card, which waits for a press with no
+    // time limit. The pipeline does not read as paused there.
+    tick_quiet_hold(/*playing=*/!state_.paused && !eos_latched_);
     refresh_quiet_policy();
     // Quick-add outcome from the worker (see handle_input's SELECT
     // branch). Toast state is render-thread-only, hence the drain here.
@@ -1163,25 +1198,30 @@ void PlaybackScreen::render_end_overlay(::ui::Renderer& r,
                     /*focused=*/true);
 }
 
-std::string PlaybackScreen::run_quick_add(int tmdb_id) {
+PlaybackScreen::QuickAddOutcome PlaybackScreen::run_quick_add(int tmdb_id) {
     // WORKER thread. Profile pick mirrors detail_screen.cpp's
     // pick_quality_profile_id heuristic: prefer "Any" so we don't block on
     // a profile mismatch.
     const int qp = pick_quick_add_profile_id(radarr_.get_quality_profiles());
 
-    if (qp == 0) return "No quality profile";
+    if (qp == 0) return {false, "No quality profile"};
     // Cancellable: add_movie's metadata lookup may retry for up to 45 s
-    // (VPN recovery), and the destructor joins this worker under a 20 s
-    // TimeoutStopSec.
-    if (radarr_.add_movie(tmdb_id, qp, /*monitor=*/true, [this] {
-            return shutting_down_.load(std::memory_order_acquire);
-        })) {
-        return "Added \xe2\x80\x94 searching";
+    // (VPN recovery), the destructor joins this worker under a 20 s
+    // TimeoutStopSec, and a new claim stops Radarr under it anyway.
+    if (radarr_.add_movie(tmdb_id, qp, /*monitor=*/true,
+                          [this] { return adds_held(); })) {
+        return {true, "Added \xe2\x80\x94 searching"};
     }
     // Radarr returns HTTP 400 with "This movie has already been added" in
     // the body when the title is already in the library; the error string
     // is "HTTP 400: <json body>" (quick_add_failure_toast).
-    return quick_add_failure_toast(radarr_.last_error_on_this_thread());
+    const std::string error = radarr_.last_error_on_this_thread();
+    return {add_refused_as_owned(error), quick_add_failure_toast(error)};
+}
+
+bool PlaybackScreen::adds_held() const {
+    return shutting_down_.load(std::memory_order_acquire) ||
+           (quiet_ != nullptr && quiet_->effective_full_pause());
 }
 
 void PlaybackScreen::start_deferred_adds() {
@@ -1289,32 +1329,46 @@ void PlaybackScreen::run_deferred_adds() {
                          "during the gate — waiting again");
             continue;
         }
-        for (std::size_t i = 0; i < batch.size(); ++i) {
-            const auto& d = batch[i];
-            if (shutting_down_.load(std::memory_order_acquire)) {
-                // Kiosk stopping: each add can cost seconds and the
-                // destructor is joining us under TimeoutStopSec.
-                spdlog::info("[playback] deferred quick-add: shutting down, "
-                             "{} item(s) not added", batch.size() - i);
-                std::lock_guard<std::mutex> lk(deferred_add_mtx_);
-                deferred_add_running_ = false;
-                return;
-            }
-            const std::string name =
-                d.title.empty() ? std::string("Movie") : d.title;
-            if (action == DeferredBatchAction::Drop) {
+        const auto name_of = [](const DeferredAdd& d) {
+            return d.title.empty() ? std::string("Movie") : d.title;
+        };
+        if (action == DeferredBatchAction::Drop) {
+            for (const auto& d : batch) {
                 spdlog::warn("[playback] deferred quick-add of tmdb:{} "
                              "dropped: Radarr didn't come back", d.tmdb_id);
-                ::ui::Toast::post("Couldn\xe2\x80\x99t add " + name +
+                ::ui::Toast::post("Couldn\xe2\x80\x99t add " + name_of(d) +
                                   " \xe2\x80\x94 Radarr didn't come back; "
                                   "add it from Browse");
-                continue;
             }
-            const std::string outcome = run_quick_add(d.tmdb_id);
-            spdlog::info("[playback] deferred quick-add of tmdb:{}: {}",
-                         d.tmdb_id, outcome);
-            ::ui::Toast::post(name + ": " + outcome);
+            continue;
         }
+        std::vector<DeferredAdd> left = add_until_held(
+            std::move(batch), [this] { return adds_held(); },
+            [&](const DeferredAdd& d) {
+                const QuickAddOutcome outcome = run_quick_add(d.tmdb_id);
+                if (!outcome.settled && adds_held()) return false;
+                spdlog::info("[playback] deferred quick-add of tmdb:{}: {}",
+                             d.tmdb_id, outcome.toast);
+                ::ui::Toast::post(name_of(d) + ": " + outcome.toast);
+                return true;
+            });
+        if (left.empty()) continue;
+        std::lock_guard<std::mutex> lk(deferred_add_mtx_);
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            // Kiosk stopping: each add can cost seconds and the destructor
+            // is joining us under TimeoutStopSec.
+            spdlog::info("[playback] deferred quick-add: shutting down, "
+                         "{} item(s) not added", left.size());
+            deferred_add_running_ = false;
+            return;
+        }
+        // Services claimed again: back to the front of the queue, and round
+        // to the gate, which waits out the claim.
+        spdlog::info("[playback] deferred quick-add: services claimed again, "
+                     "{} item(s) wait for the next release", left.size());
+        deferred_add_queue_.insert(deferred_add_queue_.begin(),
+                                   std::make_move_iterator(left.begin()),
+                                   std::make_move_iterator(left.end()));
     }
 }
 

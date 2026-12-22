@@ -634,7 +634,7 @@ The Media Browser is a sub-mode of the kiosk that provides movie discovery, down
 ### Data flow
 
 - TMDB → BrowseScreen / SearchScreen (movie discovery)
-- Radarr → DetailScreen (library state, queue management)
+- Radarr → DetailScreen (library state, queue management). An unanswered library read is never "not in your library" (`decide_library_verdict`): the page uses the last list Radarr gave it, else shows CHECKING YOUR LIBRARY with no buttons, and re-asks every 2 s until answered. Radarr is stopped for every FullPause movie, so this is the normal state for the 20-40 s after one
 - Prowlarr → AVAILABILITY readout on Detail (release-search seeders, async background thread)
 - qBittorrent → QueueScreen live overlay (real-time progress; Radarr's queue cache is 30-60s stale)
 - Gluetun → VPN tunnel for all torrent traffic with NAT-PMP port forwarding
@@ -809,7 +809,11 @@ catch-up).
 - **Shared claims:** MediaBrowser, MovieChannel and Game use one executor.
   A channel film claims while actually playing and releases only after
   **120 seconds** continuously without a channel film; channel surfing
-  retains the claim. MB leave releases its own claim. Only the final claim
+  retains the claim. MB leave releases its own claim, and so does an MB film
+  paused (or left on a season-end card) for **10 minutes**; play claims it
+  again (`kPausedFilmGraceS`, `PlaybackScreen::tick_quiet_hold`). Before
+  that, a film paused overnight kept every download and service stopped for
+  14 hours (2026-12-21). Only the final claim
   restores accumulated consent; a FullPause escalation survives weaker
   claims until then. Pending selections are conservative and cancellable;
   deferred adds wait for aggregate FullPause to clear before readiness checks.
@@ -913,7 +917,7 @@ Net effect: every grab is x264 H.264 in the 720p-1080p range, 1-3 GB typical, ha
 ### Confirm Remove flow (4-step orphan-proof cleanup)
 
 1. Cancel any active Radarr queue items for the movie
-2. Walk Radarr history → ask qBit to delete every torrent ever associated with the movie (catches finished+seeding torrents that step 1 misses)
+2. Walk Radarr history → ask qBit to delete every torrent ever associated with the movie (catches finished+seeding torrents that step 1 misses). Use `/api/v3/history/movie?movieId=N`: the paged `/api/v3/history` filters on `movieIds` and silently ignores `movieId`, so until 2026-12 every Remove purged the last ~24 torrents of OTHER movies with their data. `get_movie_download_hashes_checked` also drops any record that names another movie
 3. `Radarr.remove_movie(deleteFiles=true)` — removes movie record + library file
 4. Return to Library
 
