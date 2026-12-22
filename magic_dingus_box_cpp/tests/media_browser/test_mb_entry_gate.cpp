@@ -82,9 +82,14 @@ TEST_CASE("Modern TV keeps the shipped precedence: VPN config, then drive, "
             MoviesRowState::NeedsDrive);
     REQUIRE(movies_row_state(false, true, false, true) ==
             MoviesRowState::NeedsDrive);
-    // Tunnel down hides the row (the toast is the signal).
+    // Tunnel down keeps the row, and it opens: the films are on the drive.
+    // It used to vanish, which read as "my movies are gone".
     REQUIRE(movies_row_state(false, true, true, false) ==
-            MoviesRowState::HiddenTunnelDown);
+            MoviesRowState::TunnelDown);
+    REQUIRE(std::string(media_browser::kMoviesTunnelDownSublabel) ==
+            "VPN down: your movies still play");
+    REQUIRE(std::string(media_browser::kVpnDownToast) ==
+            "VPN down: downloads wait, your movies still play");
 }
 
 TEST_CASE("blocked-display row label matches OWNER_GUIDE section 10",

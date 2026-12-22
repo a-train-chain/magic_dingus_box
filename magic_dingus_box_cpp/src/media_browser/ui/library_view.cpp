@@ -165,24 +165,32 @@ std::vector<const LibraryEntry*> build_library_view(
     return view;
 }
 
-std::unordered_set<MediaRef> carry_forward_movie_refs(
+std::unordered_set<MediaRef> carry_forward_refs(
         std::unordered_set<MediaRef> fresh,
         const std::unordered_set<MediaRef>& prev,
-        bool movie_half_ok) {
-    if (movie_half_ok) return fresh;
-    // Drop whatever movie refs this cycle has (none can be trusted), keep
-    // its TV refs, and restore the last good cycle's movie refs.
+        bool movies_ok, bool tv_ok) {
+    const auto answered = [&](const MediaRef& r) {
+        return r.kind == MediaKind::Movie ? movies_ok : tv_ok;
+    };
     for (auto it = fresh.begin(); it != fresh.end();) {
-        if (it->kind == MediaKind::Movie) {
-            it = fresh.erase(it);
-        } else {
-            ++it;
-        }
+        if (answered(*it)) ++it;
+        else it = fresh.erase(it);
     }
     for (const auto& r : prev) {
-        if (r.kind == MediaKind::Movie) fresh.insert(r);
+        if (!answered(r)) fresh.insert(r);
     }
     return fresh;
+}
+
+const char* library_offline_line(bool movies_down, bool tv_down) {
+    if (movies_down && tv_down) {
+        return "Movie and TV services offline \xE2\x80\x94 titles may be out of date";
+    }
+    if (movies_down) {
+        return "Movie service offline \xE2\x80\x94 movies may be out of date";
+    }
+    if (tv_down) return "TV service offline \xE2\x80\x94 shows may be out of date";
+    return nullptr;
 }
 
 const char* library_empty_message(bool any_entries, bool movies_offline) {

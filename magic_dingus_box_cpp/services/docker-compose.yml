@@ -399,13 +399,41 @@ services:
     image: ghcr.io/thephaseless/byparr@sha256:01a46a2865d9a6db5eb8ead04ec0dd33b8fbe233e8565ae70b50d4cc0af4cfb0
     container_name: mdb_byparr
     logging: *default-logging
-    # First to go under memory pressure. Idles at ~10 MB but its headless
-    # browser peaked at 762 MB solving a challenge (measured on a 2 GB
-    # Pi 5, 2026-10-03) — the only large ANONYMOUS allocation in the stack.
-    # A mem_limit would make challenges fail (and the Cloudflare-fronted
-    # indexers with them); ranking it for the OOM killer instead lets it
-    # spike, and costs one in-flight challenge if the box truly runs out
-    # (restart: always brings it straight back). Kiosk is -500.
+    # Memory: this container ran a 2 GB Pi 5 out of RAM AND swap 15 times in
+    # five days (2026-12). The kernel's global kill came only after the whole
+    # box had stalled: the TV froze 13-33 s, and all six watchdog restarts of
+    # the kiosk that week were these. Every kill was one browser's add-on
+    # process at 1.6-2.1 GB. Two layers:
+    #
+    # 1. No ad blocker. Camoufox force-loads uBlock Origin and Byparr has no
+    #    setting for it. That process hosts add-on background pages, and
+    #    uBlock's is the only one here (the captcha add-on has none). Found
+    #    by that elimination: the runaway itself was not reproduced on a test
+    #    page, where the process took 230 MB with uBlock and a flat 32 MB
+    #    without. The entrypoint overwrites its manifest with one that runs
+    #    nothing. The folder must stay: Camoufox downloads the real one when
+    #    it is missing.
+    # 2. A cap, so anything else that runs away is killed in here. Without
+    #    uBlock one page load peaks near 530 MB and three at once (one per
+    #    protected indexer) at 1250 MB, RAM plus swap; at a 1200 MB total the
+    #    third was killed. memswap_limit is that TOTAL, not the swap part. A
+    #    deliberate runaway at these values, with the *arrs' memory
+    #    simulated, stalled the box 0.0 s.
+    #
+    # Applied when the container is next created (`compose up -d` at boot).
+    # oom_score_adj still ranks it first if the box runs out anyway (or has
+    # no cgroup memory controller, where Docker ignores the cap). Kiosk is
+    # -500.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        d="$$HOME/.cache/camoufox/addons/UBO";
+        mkdir -p "$$d";
+        printf '{"manifest_version":2,"name":"uBlock Origin (off)","version":"1"}' > "$$d/manifest.json";
+        exec uv run main.py
+    mem_limit: 700m
+    memswap_limit: 1400m
     oom_score_adj: 800
     network_mode: "service:gluetun"
     depends_on:

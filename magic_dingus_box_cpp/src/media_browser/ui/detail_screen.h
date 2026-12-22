@@ -383,10 +383,8 @@ private:
     // (Play / Search Again / Remove).
     std::optional<Movie> movie_;
     std::vector<QualityProfile> profiles_;
-    // The last library Radarr answered with, for the reads it doesn't answer
-    // (decide_library_verdict). Render thread only.
-    std::vector<Movie> last_known_library_;
-    // False while mode_ rests on last_known_library_ or on no read at all.
+    // False while mode_ rests on the last known library
+    // (RadarrClient::last_known_library) or on no read at all.
     bool library_answered_ = false;
 
     // How far THIS movie's download has got (queue_stage), for the

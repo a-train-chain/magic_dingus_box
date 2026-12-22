@@ -173,6 +173,24 @@ TEST_CASE("detail: an unanswered read falls back to the last good library",
           DetailMode::LibraryUnknown);
 }
 
+TEST_CASE("detail: an owned film opens without the internet", "[detail_logic]") {
+    // TMDB only decorates the page; the file is on the drive. No TMDB answer
+    // used to be the Error page: Retry, and no Play.
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    const LibraryVerdict owned = decide_library_verdict(false, {}, last, 20);
+    CHECK(detail_page_mode(/*tmdb_ok=*/false, owned) == DetailMode::InLibraryWithFile);
+    CHECK(detail_page_mode(false, decide_library_verdict(true, last, {}, 10)) ==
+          DetailMode::InLibraryNoFile);
+    CHECK(detail_page_mode(true, owned) == DetailMode::InLibraryWithFile);
+    // Nothing to show for a film we have no record of, whatever Radarr says.
+    CHECK(detail_page_mode(false, decide_library_verdict(true, last, {}, 30)) ==
+          DetailMode::Error);
+    CHECK(detail_page_mode(false, decide_library_verdict(false, {}, last, 30)) ==
+          DetailMode::Error);
+    CHECK(detail_page_mode(true, decide_library_verdict(true, last, {}, 30)) ==
+          DetailMode::NotInLibrary);
+}
+
 TEST_CASE("detail: an answered library read overrides the last good one",
           "[detail_logic]") {
     const std::vector<mb::Movie> fresh{movie(10, 1, true)};

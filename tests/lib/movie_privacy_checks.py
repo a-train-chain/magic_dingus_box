@@ -14,6 +14,11 @@ NAMES = (
     "qbit_paused_by_kiosk.services", "qbit_paused_by_kiosk.services.tmp",
     "qbit_paused_by_kiosk.services.claims", "qbit_paused_by_kiosk.services.claims.tmp",
 )
+# saved_lists.h: the owner's library, named so that every media_browser.db*
+# rule covers it. Like the watch history: never in an image or a release, and
+# back on the source box after cloning.
+SAVED = ("media_browser.db.saved-movies.json", "media_browser.db.saved-shows.json.tmp")
+NAMES += SAVED
 COMMITTED = ("qbit_paused_by_kiosk", "qbit_paused_by_kiosk.services",
              "qbit_paused_by_kiosk.services.claims")
 ROOT = Path(sys.argv[2]).resolve()
@@ -179,7 +184,7 @@ stash_or_abort() {{ mdb_stash_copy "$1" "$SECRET_STASH"; }}
 declare -p SECRET_PATHS > {shlex.quote(str(t / "paths.sh"))}
 ''')
     absent(box / "data", ("movie_library.json", "movie_library.json.tmp"))
-    absent(box / "build/data")
+    absent(box / "build/data", tuple(n for n in NAMES if n not in SAVED))
     shell(t, f'''source {lib}
 SECRET_STASH={shlex.quote(str(t / "stash"))}
 stash_or_abort() {{ mdb_stash_copy "$1" "$SECRET_STASH"; }}
@@ -194,8 +199,10 @@ source {shlex.quote(str(t / "paths.sh"))}
     for name in COMMITTED:
         restored = box / "data" / name
         assert (restored.read_bytes(), restored.stat().st_mode & 0o777) == before[name], f"lost source ownership: {name}"
-    absent(box / "data", tuple(n for n in NAMES if n not in COMMITTED))
-    absent(box / "build/data")
+    absent(box / "data", tuple(n for n in NAMES if n not in COMMITTED + SAVED))
+    absent(box / "build/data", tuple(n for n in NAMES if n not in SAVED))
+    for name in SAVED:
+        assert (box / "data" / name).read_text() == f"source-owner: {name}\n", name
 
 
 def first_boot(t):

@@ -127,7 +127,16 @@ BrowseScreen::BrowseScreen(RadarrClient& radarr, SonarrClient& sonarr,
                            TmdbClient& tmdb, ::app::AppState& state,
                            bool sonarr_configured)
     : radarr_(radarr), sonarr_(sonarr), tmdb_(tmdb), state_(state),
-      sonarr_configured_(sonarr_configured) {}
+      sonarr_configured_(sonarr_configured) {
+    // The last known library, until a refresh answers: owned movies stay
+    // hidden and For You has something to sample from right after a restart.
+    library_refs_ =
+        collect_movie_library_refs(*radarr_.last_known_library(), {}).movie_refs;
+    if (sonarr_configured_) {
+        const auto tv = collect_tv_library_refs(*sonarr_.last_known_library());
+        library_refs_.insert(tv.begin(), tv.end());
+    }
+}
 
 void BrowseScreen::enter() {
     want_search_screen_ = false;
@@ -167,13 +176,20 @@ void BrowseScreen::refresh_library_async() {
     // future periodic caller) while one is running is a no-op.
     bool expected = false;
     if (!lib_refresh_in_flight_.compare_exchange_strong(expected, true)) return;
+    lib_requested_at_ = std::chrono::steady_clock::now();
     // Reap a previous finished-but-not-joined worker before reusing the handle.
     if (lib_refresh_worker_.joinable()) lib_refresh_worker_.join();
-    lib_refresh_worker_ =
-        std::thread([this] {
-            run_guarded("browse library refresh",
-                        [&] { run_library_refresh(); });
-        });
+    try {
+        lib_refresh_worker_ =
+            std::thread([this] {
+                run_guarded("browse library refresh",
+                            [&] { run_library_refresh(); });
+            });
+    } catch (const std::system_error& e) {
+        // terminate() otherwise; the retry in update() asks again.
+        spdlog::warn("[BrowseScreen] library refresh spawn failed: {}", e.what());
+        lib_refresh_in_flight_.store(false);
+    }
 }
 
 void BrowseScreen::run_library_refresh() {
@@ -301,28 +317,24 @@ void BrowseScreen::apply_library_pending() {
     }
     lib_result_ready_.store(false);
 
-    services_ok_ = r.services_ok;
     lib_refresh_done_once_ = true;
     lib_fetch_ok_[static_cast<int>(MbMode::Movies)] =
         r.services_ok && r.movie_fetch_ok;
     lib_fetch_ok_[static_cast<int>(MbMode::Tv)] = r.tv_fetch_ok;
     spdlog::info("[BrowseScreen] library refresh applied: radarr_ok={}, "
                  "movies={} (ok={}), shows={} (ok={}), downloading={}",
-                 services_ok_, r.movie_refs.size(), r.movie_fetch_ok,
+                 r.services_ok, r.movie_refs.size(), r.movie_fetch_ok,
                  r.tv_refs.size(), r.tv_fetch_ok, r.downloading_refs.size());
     // Replace per kind, never wholesale: when only one service answered, the
     // other's contribution must survive or its mode's in-library hide
     // silently stops working. Replacing (rather than clearing then filling)
     // means no reader ever sees a momentarily-empty set.
     bool refs_changed = false;
-    // MOVIE GATE IS `r.services_ok` ALONE — unchanged from the shipped code.
-    // Adding `&& r.movie_fetch_ok` here would RETAIN the previous sets when a
-    // reachable Radarr's library GET fails, instead of replacing them with
-    // empties. That is probably better behavior, but it is a change to a
-    // shipped movie path, and this task is the TV task. Movie mode must
-    // behave identically; if the retain-on-failure fix is wanted it gets its
-    // own change and its own hardware check.
-    if (r.services_ok) {
+    // Both reads must answer. A Radarr that pings but fails the library GET
+    // (seen on hardware, 2026-12-21: just back from a restart) used to
+    // replace the refs with nothing, which put owned movies back in the
+    // charts and left For You with no library until the next visit.
+    if (r.services_ok && r.movie_fetch_ok) {
         replace_refs_of_kind(library_refs_, MediaKind::Movie, r.movie_refs);
         // Deliberate asymmetry for now: downloading_refs_ is still a full
         // replace, not kind-aware like library_refs_ above. Safe today
@@ -380,7 +392,11 @@ void BrowseScreen::apply_library_pending() {
         }
     }
     // For You deferred-sample hook (spec 1c entry rule case b).
-    if (foryou_waiting_for_library_ && category_ == Category::ForYou) {
+    if (category_ == Category::ForYou &&
+        foryou_samples_on_refresh(foryou_waiting_for_library_,
+                                  lib_fetch_ok_[static_cast<int>(mode())],
+                                  movies_.empty(), foryou_job_ != nullptr,
+                                  foryou_failed_)) {
         foryou_waiting_for_library_ = false;
         start_foryou_sample(/*background=*/false);
     }
@@ -482,8 +498,15 @@ void BrowseScreen::start_foryou_sample(bool background) {
     if (foryou_job_ && foryou_job_->remaining.load(std::memory_order_acquire) > 0) {
         if (foryou_job_->mode == mode()) {
             // Same mode: a repeat trigger would only stack another batch of
-            // workers onto a slow egress. Ignore, as before.
-            spdlog::info("[BrowseScreen] For You sample already in flight; ignoring");
+            // workers onto a slow egress, so take over the one running. Its
+            // generation is out of date if the owner left the tab and came
+            // back (activate_foryou bumps it), and a job that isn't adopted
+            // is discarded with nothing to replace it: an empty tab for good.
+            spdlog::info("[BrowseScreen] For You sample already in flight; using it");
+            foryou_job_->gen = tmdb_current_gen_.load();
+            foryou_job_->background = foryou_job_->background && background;
+            foryou_failed_ = false;
+            if (movies_.empty()) loading_ = true;
             return;
         }
         // DIFFERENT mode: the toggle already bumped the generation, so that
@@ -640,6 +663,7 @@ void BrowseScreen::load_category(Category cat) {
     page_window_base_ = 1;
     shuffle_retry_base1_ = false;
     window_is_discover_ = false;
+    chart_failed_ = false;
     if (is_nav_chip(cat)) {
         loading_ = false;
         return;
@@ -657,14 +681,31 @@ void BrowseScreen::load_category(Category cat) {
         // time the user enters the Filter category.
         ensure_genres_loaded();
     }
-    loading_ = true;
+    // With a saved list on screen the fetch is a background refresh of it.
+    const bool showing_saved = show_saved_chart(cat);
+    loading_ = !showing_saved;
     // Bump the generation so any in-flight workers from a previous
     // category drop their results when they finish. The new worker
     // captures this gen via spawn_page_worker.
     tmdb_current_gen_.fetch_add(1);
     spdlog::info("[BrowseScreen] load_category: {} (gen={})",
                  label_for_category(cat), tmdb_current_gen_.load());
-    spawn_page_worker(cat, /*page=*/1);
+    spawn_page_worker(cat, /*page=*/1, /*is_revalidate=*/showing_saved);
+}
+
+// The chart as TMDB last answered it goes up at once and is refreshed behind:
+// nothing to wait for, and something to see with no internet. Stamped as
+// never loaded, so enter() asks again if that refresh doesn't land.
+bool BrowseScreen::show_saved_chart(Category cat) {
+    if (!is_chart_category(cat)) return false;
+    TmdbList saved = tmdb_.saved_chart(
+        tv_mode() ? MediaKind::Tv : MediaKind::Movie,
+        cat == Category::Popular ? TmdbChart::Popular : TmdbChart::TopRated);
+    merge_page_hits(movies_, loaded_refs_, library_refs_, saved.hits,
+                    /*replace=*/true);
+    if (movies_.empty()) return false;
+    chart_loaded_at_ = {};
+    return true;
 }
 
 void BrowseScreen::load_shuffle(Category cat, int base_page) {
@@ -728,6 +769,7 @@ void BrowseScreen::revalidate_active_chart() {
     page_window_base_ = 1;
     shuffle_retry_base1_ = false;
     fetching_more_ = true;
+    chart_attempt_at_ = std::chrono::steady_clock::now();
     next_page_to_fetch_ = 2;
     const uint64_t gen = tmdb_current_gen_.load();
     spdlog::info("[BrowseScreen] TTL revalidate: {} (gen={})",
@@ -762,8 +804,33 @@ void BrowseScreen::revalidate_active_chart() {
     }
 }
 
-void BrowseScreen::spawn_page_worker(Category cat, int page) {
+void BrowseScreen::retry_failed_loads() {
+    const auto now = std::chrono::steady_clock::now();
+    if (is_chart_category(category_) &&
+        chart_retry_due(chart_failed_, fetching_more_ || loading_,
+                        tmdb_.has_api_key(), now - chart_attempt_at_)) {
+        spdlog::info("[BrowseScreen] {} failed to load; trying again",
+                     label_for_category(category_));
+        // The first page of whichever list failed. A refresh, so a list on
+        // screen stays, and an empty grid keeps saying LoadFailed instead of
+        // flipping to Loading every ten seconds.
+        tmdb_current_gen_.fetch_add(1);
+        page_window_base_ = 1;
+        shuffle_retry_base1_ = false;
+        spawn_page_worker(window_is_discover_ ? Category::Filter : category_,
+                          /*page=*/1, /*is_revalidate=*/true);
+    }
+    if (library_retry_due(lib_refresh_done_once_,
+                          lib_fetch_ok_[static_cast<int>(mode())],
+                          !tv_mode() || sonarr_configured_,
+                          now - lib_requested_at_)) {
+        refresh_library_async();
+    }
+}
+
+void BrowseScreen::spawn_page_worker(Category cat, int page, bool is_revalidate) {
     fetching_more_ = true;
+    chart_attempt_at_ = std::chrono::steady_clock::now();
     next_page_to_fetch_ = page + 1;
     const uint64_t gen = tmdb_current_gen_.load();
     const MbMode m = mode();
@@ -772,17 +839,19 @@ void BrowseScreen::spawn_page_worker(Category cat, int page) {
         // follow-up pages hit the same endpoint the base page did. Pass the
         // filter by value to avoid racing the user mutating it while we fetch.
         if (m == MbMode::Tv) {
-            tmdb_workers_.spawn([this, gen, filter = current_tv_filter_, page]() {
-                run_reload_tv_filter_page(gen, filter, page);
+            tmdb_workers_.spawn([this, gen, filter = current_tv_filter_, page,
+                                 is_revalidate]() {
+                run_reload_tv_filter_page(gen, filter, page, is_revalidate);
             });
         } else {
-            tmdb_workers_.spawn([this, gen, filter = current_filter_, page]() {
-                run_reload_filter_page(gen, filter, page);
+            tmdb_workers_.spawn([this, gen, filter = current_filter_, page,
+                                 is_revalidate]() {
+                run_reload_filter_page(gen, filter, page, is_revalidate);
             });
         }
     } else {
-        tmdb_workers_.spawn([this, gen, cat, m, page]() {
-            run_load_page(gen, cat, m, page);
+        tmdb_workers_.spawn([this, gen, cat, m, page, is_revalidate]() {
+            run_load_page(gen, cat, m, page, is_revalidate);
         });
     }
 }
@@ -1053,6 +1122,7 @@ void BrowseScreen::apply_pending() {
                          pp.ok, pp.movies.size());
             fetching_more_ = false;
             more_available_ = false;
+            chart_failed_ = !pp.ok;
             continue;
         }
         // A shuffled base page that is genuinely empty (ok, 0 hits — possible
@@ -1080,12 +1150,21 @@ void BrowseScreen::apply_pending() {
         // The window-base page is the canonical replacement (was hardcoded
         // page 1); every other page appends.
         const bool base_page = pp.page == page_window_base_;
+        // A refresh swaps the list under the owner's cursor: note its title.
+        const bool swaps_grid = base_page && pp.is_revalidate;
+        std::optional<MediaRef> under_cursor;
+        if (swaps_grid && grid_cursor_ >= 0 &&
+            grid_cursor_ < static_cast<int>(movies_.size())) {
+            under_cursor = media_ref_of(movies_[grid_cursor_]);
+        }
         const PageMergeCounts counts = merge_page_hits(
             movies_, loaded_refs_, library_refs_, pp.movies, base_page);
         const size_t added = counts.added, dups = counts.dups, owned = counts.owned;
         if (base_page) {
-            grid_cursor_ = 0;
-            scroll_row_ = 0;
+            chart_failed_ = !pp.ok;
+            grid_cursor_ = swaps_grid
+                ? cursor_after_swap(movies_, under_cursor, grid_cursor_) : 0;
+            scroll_row_ = grid_page_first_row(grid_cursor_, kGridCols);
             // A successful base-page swap (normal load, shuffle, or a
             // revalidate that succeeds after an earlier one failed) must
             // unfreeze pagination — the immediate no_more check below can
@@ -1098,6 +1177,14 @@ void BrowseScreen::apply_pending() {
             // timestamp in place — that would read as fresh and block any
             // retry for up to the full TTL — so it is cleared and the next
             // enter() sees a stale grid and revalidates.
+            if (!pp.ok && movies_.empty() && !window_is_discover_ &&
+                show_saved_chart(category_)) {
+                // A shuffle with no internet cleared the grid for nothing:
+                // back to the saved chart, which the retry refreshes.
+                page_window_base_ = 1;
+                more_available_ = false;
+                continue;
+            }
             switch (chart_stamp_after_base_page(pp.ok, movies_.empty())) {
                 case ChartStamp::Fresh:
                     chart_loaded_at_ = std::chrono::steady_clock::now();
@@ -1176,6 +1263,7 @@ void BrowseScreen::update() {
                      genres_.size());
     }
     maybe_load_more_pages();
+    retry_failed_loads();
 }
 
 bool BrowseScreen::wants_continuous_redraw() const {
@@ -1444,6 +1532,7 @@ void BrowseScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
     si.seeds_empty            = !has_ref_of_kind(library_refs_, kind);
     si.foryou_failed          = foryou_failed_;
     si.has_api_key            = tmdb_.has_api_key();
+    si.chart_failed           = chart_failed_;
     const BrowseGridState grid_state = decide_browse_grid_state(si);
 
     // Message text AND its color are decided by the pure, Mac-testable
@@ -1483,8 +1572,10 @@ void BrowseScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
     // never had Sonarr set up must not be told Sonarr is "offline" every time
     // it lands on a chart tab in TV mode. sonarr_configured_ is irrelevant in
     // Movies mode — Radarr is never mocked in a way that reaches this path.
-    const char* service_warning = browse_service_warning(
-        lib_refresh_done_once_, lib_ok, grid_state, tv_mode(), sonarr_configured_);
+    const char* service_warning = browse_status_line(
+        chart_failed_, grid_state, tv_mode(),
+        browse_service_warning(lib_refresh_done_once_, lib_ok, grid_state,
+                               tv_mode(), sonarr_configured_));
     constexpr int kWarnFontPx = 14;
     constexpr int kWarnLineH  = 20;
     if (service_warning) {

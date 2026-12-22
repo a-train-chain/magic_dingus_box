@@ -1,5 +1,6 @@
 #include "media_browser/radarr/radarr_client.h"
 #include "media_browser/radarr/radarr_parsers.h"
+#include "media_browser/saved_lists.h"
 #include "media_browser/http/http_request.h"
 
 #include <curl/curl.h>
@@ -176,13 +177,30 @@ std::vector<MovieSearchHit> RadarrClient::lookup(const std::string& query) try {
 std::optional<std::vector<Movie>> RadarrClient::get_library_checked() try {
     auto resp = http_get("/api/v3/movie");
     if (resp.empty()) return std::nullopt;
-    return RadarrParsers::parse_movie_list(resp);
+    auto library = RadarrParsers::parse_movie_list(resp);
+    if (library.empty() && !is_empty_json_array(resp)) {
+        // A 200 with an error page or object in it. Not an empty library.
+        spdlog::warn("[radarr] get_library_checked: the answer is not a list");
+        return std::nullopt;
+    }
+    last_known_.set(library);
+    if (saved_lists_ != nullptr) saved_lists_->save(SavedLists::kMovies, std::move(resp));
+    return library;
 } catch (const std::exception& e) {
     // Unexpected JSON shape/type (Json::LogicError): report failure — the
     // empty/nullopt/false this returns is each method's normal failure
     // value — instead of letting it escape into a worker and terminate.
     spdlog::error("[radarr] get_library_checked: unexpected response shape: {}", e.what());
     return {};
+}
+
+void RadarrClient::set_saved_lists(SavedLists* saved) try {
+    saved_lists_ = saved;
+    if (saved == nullptr) return;
+    const std::string body = saved->get(SavedLists::kMovies);
+    if (!body.empty()) last_known_.set(RadarrParsers::parse_movie_list(body));
+} catch (const std::exception& e) {
+    spdlog::error("[radarr] saved library: unexpected shape: {}", e.what());
 }
 
 std::vector<Movie> RadarrClient::get_library() {
@@ -192,7 +210,24 @@ std::vector<Movie> RadarrClient::get_library() {
 std::optional<Movie> RadarrClient::get_movie(int radarr_id) try {
     auto resp = http_get("/api/v3/movie/" + std::to_string(radarr_id));
     if (resp.empty()) return std::nullopt;
-    return RadarrParsers::parse_movie(resp);
+    auto movie = RadarrParsers::parse_movie(resp);
+    if (movie) {
+        // A download landed (or its file went): the film page polls one film,
+        // and the last known library must not say otherwise.
+        last_known_.edit([&](std::vector<Movie>& all) {
+            for (auto& x : all) {
+                if (x.radarr_id != movie->radarr_id) continue;
+                if (x.has_file == movie->has_file &&
+                    x.file_container_path == movie->file_container_path) {
+                    return false;
+                }
+                x = *movie;
+                return true;
+            }
+            return false;
+        });
+    }
+    return movie;
 } catch (const std::exception& e) {
     // Unexpected JSON shape/type (Json::LogicError): report failure — the
     // empty/nullopt/false this returns is each method's normal failure
@@ -353,7 +388,17 @@ bool RadarrClient::remove_movie(int radarr_id, bool delete_files) {
     // In-band verdict: this call's own status line, nothing shared. The
     // old last_error().empty() read could be false-failed by a concurrent
     // library-poll error landing in the window after a successful DELETE.
-    return code > 0 && code < 400;
+    const bool removed = code > 0 && code < 400;
+    if (removed) {
+        last_known_.edit([&](std::vector<Movie>& all) {
+            all.erase(std::remove_if(all.begin(), all.end(),
+                                     [&](const Movie& x) { return x.radarr_id == radarr_id; }),
+                      all.end());
+            return true;
+        });
+        if (saved_lists_ != nullptr) saved_lists_->drop_entry(SavedLists::kMovies, radarr_id);
+    }
+    return removed;
 }
 
 bool RadarrClient::trigger_search(int radarr_id) {
