@@ -54,6 +54,20 @@ station.** Sold boxes never carry it (owner decision, 2026-12-22), so
 are on the card. Deploy `main` with `--build`, clone, then put the local
 build back.
 
+**Then make it fit every 64 GB card.** The capture is as big as the source
+card (63.86 GB), and other "64 GB" cards are over 1 GB smaller. Shrink it, and
+scan the result, which is the file that gets flashed:
+
+```bash
+./scripts/golden_image/finalize_image.sh --image capture.img.gz --output golden.img.gz
+./scripts/golden_image/scan_image_for_secrets.sh --image golden.img.gz \
+    --pi magic@magicpi5.local --expect-bytes 60129542144
+```
+
+It also blanks every free block with the filesystem offline, which a fill on
+the running box cannot promise. `first_boot.sh` grows the partition back to the
+card.
+
 To dry-run (walk through the prepare/restore steps without actually dd'ing):
 
 ```bash

@@ -65,7 +65,7 @@ APPDATA_EXCLUDE = [
     # live / runtime files the kiosk and web admin rewrite on their own
     D + "screenshots/*", D + "upload_temp/*", "*.log", "*.log.*",
     D + "kiosk_status.json", D + "seek_request.json", D + "tube_request.json",
-    D + "box_health_last.json",
+    D + "box_health_last.json", D + "*_reload_request",
     D + "media_browser.db*", D + "text_input_queue.jsonl",
     "*/__pycache__/*",
     # release-shipped data (OTA_UPDATE_GUARANTEES.md "UPDATED" table): an
@@ -111,6 +111,17 @@ def entry(path):
     return None  # sockets, fifos, devices: never compared
 
 
+def videos_md5(path):
+    """media_info.json by what the owner set. The file also notes when an
+    update last merged a backup into it, which changes on every update."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            videos = json.load(f)["videos"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return entry(path)
+    return hashlib.md5(json.dumps(videos, sort_keys=True).encode()).hexdigest()
+
+
 def excluded(rel, globs):
     return any(fnmatch.fnmatchcase(rel, g) for g in globs)
 
@@ -141,7 +152,7 @@ def cmd_manifest(args):
             rel = os.path.relpath(p, root)
             if excluded(rel, APPDATA_EXCLUDE):
                 continue
-            e = entry(p)
+            e = videos_md5(p) if rel == D + "media_info.json" else entry(p)
             if e is not None:
                 result[rel] = e
     write_json(out, result)
