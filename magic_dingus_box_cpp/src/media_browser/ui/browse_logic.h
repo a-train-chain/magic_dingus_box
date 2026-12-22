@@ -202,7 +202,7 @@ inline BrowseGridState decide_browse_grid_state(const BrowseStateInputs& in) {
 // provisioned before the Sonarr stack existed, or never paired with it), and
 // the mock's get_library_checked() always returns nullopt (63f9046) — so
 // lib_fetch_ok_[Tv] is permanently false there, not intermittently. Telling
-// that owner "Sonarr service offline" accuses a service they never had of
+// that owner "TV service offline" accuses a service they never had of
 // having gone down. Only the TV branch of LibraryUnavailable reads this
 // flag: Movies mode never reaches it, because Radarr is never mocked in a
 // way that reaches this path (Media Browser's feature gate hides MB
@@ -216,8 +216,8 @@ inline const char* browse_grid_state_message(BrowseGridState state, bool tv_mode
         case BrowseGridState::Loading:
             return "Loading...";
         case BrowseGridState::LibraryUnavailable:
-            if (!tv_mode) return "Radarr service offline";
-            return sonarr_configured ? "Sonarr service offline"
+            if (!tv_mode) return "Movie service offline";
+            return sonarr_configured ? "TV service offline"
                                       : "TV library not set up on this box";
         case BrowseGridState::RecommendationsFailed:
             return "Couldn't load recommendations \xE2\x80\x94 try again later";

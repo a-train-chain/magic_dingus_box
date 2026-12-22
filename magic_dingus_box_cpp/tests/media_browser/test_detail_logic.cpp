@@ -421,6 +421,16 @@ TEST_CASE("detail: display metadata fallback chain", "[detail_logic]") {
     CHECK(resolve_detail_display(t, m).poster_url == "radarr.jpg");
     CHECK(resolve_detail_display(std::nullopt, std::nullopt).title == "Untitled");
 
+    // No internet: what the grid the film was picked from already showed.
+    const KnownMovie known{"Heat (grid)", "grid.jpg", 1995, 8.2};
+    d = resolve_detail_display(std::nullopt, std::nullopt, known);
+    CHECK(d.title == "Heat (grid)");
+    CHECK(d.year == 1995);
+    CHECK(d.rating == 8.2);
+    CHECK(d.poster_url == "grid.jpg");
+    CHECK(resolve_detail_display(std::nullopt, m, known).title == "Heat (Radarr)");
+    CHECK(resolve_detail_display(t, std::nullopt, known).title == "Heat (grid)");
+
     CHECK(detail_play_title(std::nullopt, m) == "Heat (Radarr)");
     t.title = "Heat";
     CHECK(detail_play_title(t, m) == "Heat");
@@ -444,7 +454,7 @@ TEST_CASE("detail: header, meta and small copy", "[detail_logic]") {
     CHECK(quoted_tagline("Free your mind.") ==
           "\xE2\x80\x9C" "Free your mind.\xE2\x80\x9D");
     CHECK(std::string(detail_error_message(true)) ==
-          "Couldn't fetch movie info from TMDB.");
+          "Can't load this movie's details. Check the internet.");
     CHECK(std::string(detail_error_message(false)) ==
           "No TMDB key " + kDash + " add one in the Content Manager, Media Browser tab.");
 

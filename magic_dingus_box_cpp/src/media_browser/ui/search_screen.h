@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "media_browser/radarr/radarr_types.h"
+#include "media_browser/ui/known_movie.h"
 #include "media_browser/ui/mb_screen.h"
 #include "media_browser/ui/worker_pool.h"
 #include "ui/virtual_keyboard.h"
@@ -89,6 +90,7 @@ public:
     // in main.cpp reads this to forward to DetailScreen on transition
     // (same handoff pattern BrowseScreen uses).
     int selected_tmdb_id() const { return selected_tmdb_id_; }
+    const KnownMovie& selected_known() const { return selected_known_; }
 
     // Phone Remote integration: expose the search field's keyboard so
     // main.cpp can route phone-typed characters into it via the
@@ -155,6 +157,7 @@ private:
     int scroll_row_ = 0;
 
     int selected_tmdb_id_ = 0;
+    KnownMovie selected_known_;  // what the grid shows of it
 
     // --- Result-chip caches ----------------------------------------------
     // tmdb_ids in the Radarr library. Drives the IN LIBRARY chip.

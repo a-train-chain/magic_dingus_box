@@ -16,6 +16,7 @@
 #include "media_browser/tmdb_client.h"
 #include "media_browser/ui/browse_logic.h"
 #include "media_browser/ui/browse_view.h"
+#include "media_browser/ui/known_movie.h"
 #include "media_browser/ui/mb_filter_overlay.h"
 #include "media_browser/ui/mb_filter_state.h"
 #include "media_browser/ui/mb_screen.h"
@@ -90,6 +91,7 @@ public:
     // tmdb_id of the poster most recently selected by the user. Consumed by
     // the dispatcher in main.cpp to forward to DetailScreen on transition.
     int selected_tmdb_id() const { return selected_tmdb_id_; }
+    const KnownMovie& selected_known() const { return selected_known_; }
 
 private:
     // Top-strip chip order (content chips load a grid; nav chips
@@ -122,15 +124,13 @@ private:
     // drains the worker's pending result on a future tick. Idempotent
     // when called repeatedly with the same cat — generation counter
     // handles rapid category-flip without serializing on join.
+    // Applies the tab's saved filter: the only way in to a tab's list.
     void load_category(Category cat);
+    bool load_filtered_chart(Category cat);  // true = a filter is on; loading
     void reload_filter_results();
-    // Hybrid endpoint reload: uses /popular or /top_rated when no filters
-    // are active; switches to /discover/movie when any filter is set.
-    // Called from the FilterOverlay commit callback.
-    void reload_for_category();
     // Shared persist half of the overlay commit (spec 1b): write per-tab
     // filter state + save settings.json, WITHOUT the reload — the commit
-    // path adds reload_for_category(), the shuffle path adds do_shuffle().
+    // path adds load_category(), the shuffle path adds do_shuffle().
     void persist_filter_state(MbMode mode_for_write, FilterTabKind tab, const FilterState& fs);
     // The persisted Movies/TV mode. Single source of truth — BrowseScreen
     // keeps no shadow copy, so a mode written by the overlay's toggle handler
@@ -154,7 +154,7 @@ private:
     bool show_saved_chart(Category cat);   // true = the grid holds it now
     void retry_failed_loads();             // each update(): chart and library
     // True when the committed filter state for the active chart tab routes
-    // it through /discover (extracted from reload_for_category).
+    // it through /discover (the load_filtered_chart test).
     bool active_chart_filters_active() const;
     // Worker entry — runs the synchronous TMDB call off-thread.
     // Each spawned worker fetches ONE page; multiple page workers may be
@@ -220,6 +220,7 @@ private:
     // because a Radarr outage must not blank the TMDB-sourced TV grids.
 
     int selected_tmdb_id_ = 0;
+    KnownMovie selected_known_;  // what the grid shows of it
     // Set when handle_input() wants the dispatcher to transition to Search
     // (via the top-strip Search category). Cleared on the next enter().
     bool want_search_screen_ = false;

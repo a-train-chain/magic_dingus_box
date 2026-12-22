@@ -24,6 +24,7 @@
 #include "media_browser/prowlarr/prowlarr_client.h"
 #include "media_browser/radarr/radarr_types.h"
 #include "media_browser/tmdb_client.h"
+#include "media_browser/ui/known_movie.h"
 #include "media_browser/ui/mb_chrome.h"
 #include "media_browser/ui/mb_tone.h"
 #include "media_browser/ui/mb_ui_utils.h"
@@ -463,7 +464,8 @@ inline std::string join_with_bullet(const std::vector<std::string>& items) {
 
 // The page's display metadata: TMDB first; a page whose TMDB detail has no
 // title falls back to the Radarr record (title, year, rating, runtime,
-// overview, and the poster when TMDB gave none); "Untitled" last.
+// overview, and the poster when TMDB gave none), then to what the grid it was
+// picked from showed (no internet); "Untitled" last.
 struct DetailDisplay {
     std::string title, tagline, overview, language;
     int year = 0, runtime = 0, vote_count = 0;
@@ -473,7 +475,8 @@ struct DetailDisplay {
 };
 
 inline DetailDisplay resolve_detail_display(const std::optional<TmdbMovieDetail>& tmdb,
-                                            const std::optional<Movie>& movie) {
+                                            const std::optional<Movie>& movie,
+                                            const KnownMovie& known = {}) {
     DetailDisplay d;
     if (tmdb.has_value()) {
         d.title      = tmdb->title;
@@ -496,6 +499,12 @@ inline DetailDisplay resolve_detail_display(const std::optional<TmdbMovieDetail>
         d.runtime  = movie->runtime_minutes;
         d.overview = movie->overview;
         if (d.poster_url.empty()) d.poster_url = movie->poster_url;
+    }
+    if (d.title.empty() && !known.title.empty()) {
+        d.title  = known.title;
+        d.year   = known.year;
+        d.rating = known.rating;
+        if (d.poster_url.empty()) d.poster_url = known.poster_url;
     }
     if (d.title.empty()) d.title = "Untitled";
     return d;
@@ -685,7 +694,7 @@ inline std::string runtime_mismatch_text(int file_runtime_minutes, int runtime_m
 // SkyHook proxy works without a TMDB key) and then fails here because
 // get_movie() is TMDB-direct — name the real cause.
 inline const char* detail_error_message(bool has_tmdb_key) {
-    return has_tmdb_key ? "Couldn't fetch movie info from TMDB."
+    return has_tmdb_key ? "Can't load this movie's details. Check the internet."
                         : "No TMDB key \xE2\x80\x94 add one in the Content Manager, "
                           "Media Browser tab.";
 }

@@ -78,13 +78,13 @@ namespace media_browser::ui {
 //
 // Error / empty states:
 //   - Radarr side: RadarrClient::get_queue_checked() returned nullopt
-//     -> "Radarr service offline" (centered, when nothing else is on
-//     screen) or a small "Radarr offline — <detail>" warning line
+//     -> "Movie service offline" (centered, when nothing else is on
+//     screen) or a small "Movie service offline — <detail>" warning line
 //     stacked under the count/refresh sub-line (when TV rows keep the
 //     combined list non-empty — this is keyed on the Radarr side alone,
 //     independent of tv_).
 //   - Sonarr side: tv_unreachable_ true and tv_ non-empty -> a small
-//     "Sonarr offline — TV downloads may be out of date" warning line,
+//     "TV service offline — TV downloads may be out of date" warning line,
 //     same stack. tv_unreachable_ true and tv_ EMPTY (nothing retained
 //     to show) -> the centered empty-state swaps its "Add a movie…"
 //     hint for the same warning rather than implying everything's fine.

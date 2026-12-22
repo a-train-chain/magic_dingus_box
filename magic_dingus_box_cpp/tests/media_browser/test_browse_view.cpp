@@ -291,9 +291,9 @@ TEST_CASE("browse view: service warning line", "[browse_view]") {
     CHECK(browse_service_warning(true, false, S::LibraryUnavailable, true, true) ==
           nullptr);
     CHECK(std::string(browse_service_warning(true, false, S::Grid, false, false)) ==
-          "Radarr offline " + dash + " in-library hiding may be stale");
+          "Movie service offline " + dash + " movies you own may show up here");
     CHECK(std::string(browse_service_warning(true, false, S::Loading, true, true)) ==
-          "Sonarr offline " + dash + " in-library hiding may be stale");
+          "TV service offline " + dash + " shows you own may not be marked");
     CHECK(std::string(browse_service_warning(true, false, S::Grid, true, false)) ==
           "TV library not set up " + dash + " in-library hiding unavailable");
 }
@@ -380,7 +380,7 @@ TEST_CASE("browse view: refreshing a list keeps the cursor on its title",
 
 TEST_CASE("browse view: an old list on screen says it is old", "[browse_view]") {
     using S = BrowseGridState;
-    const char* service = "Radarr offline";
+    const char* service = "Movie service offline";
     CHECK(std::string(browse_status_line(true, S::Grid, false, service)) ==
           "Can't reach the movie list \xE2\x80\x94 showing the last one, trying again");
     CHECK(std::string(browse_status_line(true, S::Grid, true, nullptr)) ==

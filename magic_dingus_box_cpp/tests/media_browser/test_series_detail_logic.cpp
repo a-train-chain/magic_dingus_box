@@ -247,7 +247,7 @@ TEST_CASE("series detail state resolver: precedence and copy", "[series_detail]"
     CHECK(std::string(series_detail_state_message(SeriesDetailState::NotConfigured))
           == "TV library not set up on this box");
     CHECK(std::string(series_detail_state_message(SeriesDetailState::SonarrUnreachable))
-          == "Sonarr service offline");
+          == "TV service offline");
     CHECK(series_detail_state_message(SeriesDetailState::NotInLibrary) == nullptr);
     CHECK(series_detail_state_message(SeriesDetailState::InLibrary) == nullptr);
 }

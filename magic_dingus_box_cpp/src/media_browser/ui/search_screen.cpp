@@ -11,6 +11,7 @@
 
 #include "app/redraw_gate.h"
 #include "media_browser/radarr/radarr_client.h"
+#include "media_browser/tmdb_image.h"
 #include "media_browser/ui/mb_ui_utils.h"
 #include "ui/renderer.h"
 #include "ui/theme.h"
@@ -482,7 +483,11 @@ Screen SearchScreen::handle_input(const std::vector<platform::InputEvent>& event
             if (!results_.empty() &&
                 grid_cursor_ >= 0 &&
                 grid_cursor_ < static_cast<int>(results_.size())) {
-                selected_tmdb_id_ = results_[grid_cursor_].tmdb_id;
+                const MovieSearchHit& hit = results_[grid_cursor_];
+                selected_tmdb_id_ = hit.tmdb_id;
+                selected_known_ = {hit.title,
+                                   tmdb_image_url_with_size(hit.poster_url, kTmdbGridPosterSize),
+                                   hit.year, hit.rating};
                 return Screen::Detail;
             }
             continue;

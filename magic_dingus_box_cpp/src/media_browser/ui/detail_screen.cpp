@@ -1233,9 +1233,9 @@ void DetailScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
     }
 
     // --- Pull metadata once (Error state may have nullopt detail) ----
-    // TMDB first, the Radarr record as fallback, "Untitled" last
+    // TMDB first, the Radarr record, then the grid's copy, "Untitled" last
     // (resolve_detail_display).
-    const DetailDisplay disp = resolve_detail_display(tmdb_detail_, movie_);
+    const DetailDisplay disp = resolve_detail_display(tmdb_detail_, movie_, known_);
     const std::string& title = disp.title;
     const std::string& tagline = disp.tagline;
     const std::string& overview = disp.overview;
