@@ -183,6 +183,29 @@ fi
 log "Preflight: secret tripwire clean"
 
 # ---------------------------------------------------------------------------
+# Preflight: refuse to clone the private station
+# ---------------------------------------------------------------------------
+# Owner decision, 2026-12-22: boxes that are sold never carry it. It is not in
+# main; a box that has it runs a local build. Step 2c takes its flags off the
+# image, but its artwork, its source and the app built from them would ship.
+station_hits=()
+for candidate in "$CPP_DIR/assets/stations" "$CPP_DIR/build/assets/stations" \
+                 "$CPP_DIR/src/app/private_station.h"; do
+    if [[ -e "$candidate" ]]; then station_hits+=("$candidate"); fi
+done
+if grep -qa 'atlas-v1\.png' "$CPP_DIR/build/magic_dingus_box_cpp" 2>/dev/null; then
+    station_hits+=("$CPP_DIR/build/magic_dingus_box_cpp (the app itself: rebuild it)")
+fi
+if [[ ${#station_hits[@]} -gt 0 ]]; then
+    log "ERROR: this box carries the private station — refusing to clone."
+    for hit in "${station_hits[@]}"; do log "         $hit"; done
+    log "       Deploy main to it first (deploy_cpp.sh --build), clone, then put the"
+    log "       local build back. Nothing has been changed."
+    exit 1
+fi
+log "Preflight: no private station"
+
+# ---------------------------------------------------------------------------
 # Preflight: refuse to clone a box on the BETA update channel
 # ---------------------------------------------------------------------------
 # config/update_channel = "beta" makes a box take pre-release builds. It is
@@ -1244,7 +1267,7 @@ unset _i _store _pruned _stashed
 # via its own `mkdir -p "$(dirname "$dest")"`.
 # Opt-in station packs on SD are owner content. An external pack is a
 # symlink to the separately mounted movie disk, outside the SD image.
-for file in /var/lib/magic-dingus-box/stations/*/{atlas-v1.png,enabled}; do
+for file in /var/lib/magic-dingus-box/stations/*/{atlas-v1.png,enabled,unlocked} "${INSTALL_DIR}/config"/stations/*/{off,unlocked}; do
     [[ -f "$file" && ! -L "$file" ]] && SECRET_PATHS+=("$file")
 done
 _expanded=()

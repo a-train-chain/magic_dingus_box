@@ -337,7 +337,7 @@ fi
 
 # Remove personal station packs from the shipping SD. Never follow the
 # optional link to the owner's external pack drive.
-for file in /var/lib/magic-dingus-box/stations/*/{atlas-v1.png,enabled}; do
+for file in /var/lib/magic-dingus-box/stations/*/{atlas-v1.png,enabled,unlocked} "${CONFIG_DIR}"/stations/*/{off,unlocked}; do
     if [[ -L "$file" ]]; then rm -f -- "$file"
     elif [[ -f "$file" ]]; then shred -u -- "$file"; fi
 done
