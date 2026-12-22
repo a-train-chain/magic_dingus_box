@@ -13,43 +13,26 @@ Two failure classes are handled, for BOTH *arrs:
    sits in warning forever, blocking the operator from getting the real
    content.
 
-2. DEAD-SWARM STALLS (the 2026-08-02 Game of Thrones case): an indexer
-   with fabricated seeder counts (TorrentDownload advertised 24 seeders
-   on a swarm qBittorrent measured at 0) wins a grab; the torrent sits
-   in stalledDL forever. Neither *arr ever recovers on its own — qBit
-   stall states surface as a WARNING, never a FAILURE, so Failed
-   Download Handling can't fire (Sonarr#7382, closed not-planned) —
-   and worse, the stalled item actively rejects every live replacement
-   with "Release in queue already meets cutoff". Reap policy,
-   deliberately conservative for a family appliance:
-     - errorMessage says "stalled with no connections"
-     - AND essentially zero progress (<= 2% downloaded; a mid-download
-       stall might still recover peers, and re-grabbing throws bytes
-       away — leave those for the operator)
-     - AND the grab is older than STALL_GRACE_MIN (a fresh torrent
-       legitimately spends its first moments at 0 seeds while DHT
-       spins up; the healthy GoT replacement showed stalledDL for its
-       first ~10 seconds)
-     - AND (the two-strike rule) the SAME download was already
-       stall-condemned on a previous run >= STALL_PERSIST_MIN ago with
-       sizeleft UNCHANGED. One observation is not enough: qBit reports
-       stalledDL during the perfectly healthy reconnection window right
-       after torrents are RESUMED — and the kiosk resumes all torrents
-       at the end of every movie (the playback contention guard) and on
-       every boot. The *arrs cache that message in the queue API for up
-       to ~1 min between refreshes, so a single 15-min timer tick can
-       absolutely land inside it. Candidates live in a state file under
-       /tmp (tmpfs): a reboot wipes it, so the boot-catch-up run can
-       never reap on stale pre-reboot evidence — dead torrents just
-       wait one extra tick. Any progress (sizeleft change) resets the
-       candidacy clock.
-   NEVER reaped: paused downloads. The kiosk pauses ALL torrents during
-   movie playback; paused/stopped torrents carry NO errorMessage at all
-   (verified against Sonarr 4.0.19 / Radarr 5.14 source: stoppedDL and
-   pausedDL map to Paused with no message set), so STALL_RE has nothing
-   to match. PAUSE_RE is kept as cheap insurance should that mapping
-   ever change. Note the stall string is UI-language-localized — on a
-   non-English *arr the reaper goes inert (fail-safe direction).
+2. STUCK DOWNLOADS: nobody is sharing the copy that was picked, or they
+   share it at a crawl. Neither *arr recovers on its own: qBit stall states
+   surface as a WARNING, never a FAILURE, so Failed Download Handling can't
+   fire (Sonarr#7382, closed not-planned), and the stuck item makes them
+   reject every live replacement with "Release in queue already meets
+   cutoff". Read from qBittorrent itself, not from the *arrs' message:
+     - NOTHING ARRIVED (<= 2%) and not one new byte in 45 minutes: swap it.
+       Includes a magnet that never gets its file list (metaDL), which the
+       *arrs report as plain "queued" with no message.
+     - PART-WAY and under 1% gained in 3 hours: look for another copy first
+       and swap only if there is one. Until 2026-12 these were left for the
+       operator, but the prompt that told them had been switched off: one
+       film sat for 38 hours, through 150 runs of this timer, and its
+       replacement then took 40 minutes. One look per run (up to 110 s; the
+       unit is killed at 300) and one per 3 hours per download.
+   Only time the torrent really ran counts, by qBit's own time_active:
+   paused for a film or a game, queued behind others, box off, and VPN down
+   all stop the clock. That is also why the clocks can outlive a reboot,
+   and why the minute or two of reconnecting after every resume can't add
+   up: the next byte clears it.
 
 For each condemned record this watchdog:
   1. Removes the queue item with blocklist=true (so the same release
@@ -75,10 +58,11 @@ run via a 15-min systemd timer.
 import http.client
 import json
 import re
+import subprocess
 import sys
-import urllib.request
 import urllib.error
-from datetime import datetime, timedelta, timezone
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 # Connection-level failures that must never flap the unit: OSError covers
@@ -106,17 +90,22 @@ BAD_SIGNATURES = [
 ]
 BAD_RE = re.compile("|".join(BAD_SIGNATURES), re.IGNORECASE)
 
-# Dead-swarm stall reaping (failure class 2 above).
-STALL_RE = re.compile(r"stalled with no connections", re.IGNORECASE)
-PAUSE_RE = re.compile(r"paused", re.IGNORECASE)
-STALL_GRACE_MIN = 45
-STALL_MAX_PROGRESS = 0.02
-# Two-strike persistence: a stall-condemned download is only reaped when
-# it was ALSO condemned >= this many minutes earlier with no progress in
-# between. 12 rather than 15 so normal 15-min timer jitter can't make
-# every second strike miss by seconds. /tmp is tmpfs — reboot resets.
-STALL_PERSIST_MIN = 12
-STALL_STATE_FILE = Path("/tmp/mdb_stall_candidates.json")
+# Stuck downloads (failure class 2 above). Seconds of running time.
+QUIET_LIMIT_S = 45 * 60      # not one new byte, with next to nothing so far
+NEARLY_NOTHING = 0.02
+CRAWL_LIMIT_S = 3 * 3600     # less than CRAWL_GAIN of the file gained
+CRAWL_GAIN = 0.01
+LOOK_AGAIN_S = 3600          # after a look for another copy that failed
+LOOK_TIMEOUT_S = 110         # the *arrs answer after their slowest site: 79 s seen
+RUNNING_STATES = {"stalledDL", "metaDL", "forcedMetaDL", "downloading", "forcedDL"}
+# The *arrs reject everything while a download of the title is queued. That
+# reason goes away with the stuck copy; any other one stays.
+QUEUE_RE = re.compile(r"\bqueued?\b", re.IGNORECASE)
+# On disk, so a box that is switched off every night still gets to 3 hours.
+# Torrent hashes and counters only; first_boot.sh wipes it on clones.
+STALL_STATE_FILE = Path("/var/lib/magic-dingus/stall_watch.json")
+CLOCK_KEYS = ("added", "active", "counting", "have", "mark", "quiet", "crawl")
+QBIT_BASE = "http://localhost:8080/api/v2"
 
 
 def env_var(name):
@@ -129,14 +118,53 @@ def env_var(name):
     return None
 
 
-def api(base, key, method, path, body=None):
+def api(base, key, method, path, body=None, timeout=20):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         base + path, data=data, method=method,
         headers={"X-Api-Key": key, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
         return json.loads(raw) if raw else None
+
+
+def read_qbit():
+    """{"torrents": {hash: info}, "connected": bool}, or None if it didn't
+    answer."""
+    password = env_var("MDB_QBIT_PASS") or env_var("QBITTORRENT_ADMIN_PASSWORD")
+    if not password:
+        return None
+    try:
+        login = urllib.parse.urlencode({"username": "admin", "password": password})
+        with urllib.request.urlopen(QBIT_BASE + "/auth/login", login.encode(),
+                                    timeout=10) as r:
+            cookie = (r.headers.get("Set-Cookie") or "").split(";")[0]
+        if not cookie:
+            print("[auto-blocklist] qBittorrent refused the password", file=sys.stderr)
+            return None
+
+        def get(path):
+            req = urllib.request.Request(QBIT_BASE + path, headers={"Cookie": cookie})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.load(r)
+
+        torrents = {str(t["hash"]).lower(): t for t in get("/torrents/info")}
+        status = get("/transfer/info").get("connection_status")
+        return {"torrents": torrents, "connected": status != "disconnected"}
+    except (*NET_ERRORS, KeyError, TypeError, AttributeError) as e:
+        print(f"[auto-blocklist] qBittorrent unreachable: {e}", file=sys.stderr)
+        return None
+
+
+def tunnel_healthy() -> bool:
+    """Gluetun's own healthcheck: DNS + TCP + TLS through the VPN."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Health.Status}}", "mdb_gluetun"],
+            capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.stdout.strip() == "healthy"
 
 
 def message_matches_bad_signature(messages_block) -> bool:
@@ -156,95 +184,176 @@ def message_matches_bad_signature(messages_block) -> bool:
     return False
 
 
-def is_stall_shaped(rec, now) -> bool:
-    """Failure class 2 shape: stalled message, ~no progress, past grace."""
-    msg = rec.get("errorMessage") or ""
-    if PAUSE_RE.search(msg):
-        return False
-    if not STALL_RE.search(msg):
-        return False
-    size = rec.get("size") or 0
-    sizeleft = rec.get("sizeleft") or 0
-    # size 0 = metadata never even fetched; that counts as zero progress.
-    if size > 0 and (size - sizeleft) / size > STALL_MAX_PROGRESS:
-        return False
-    added = rec.get("added")
-    if not added:
-        return False
-    try:
-        added_dt = datetime.fromisoformat(added.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return (now - added_dt) > timedelta(minutes=STALL_GRACE_MIN)
-
-
-def load_stall_state():
-    """{download_id: {"first_seen": unix_ts, "sizeleft": int}} — corrupt/absent = {}."""
+def load_clocks():
+    """{hash: clock} from the last run. Anything odd in it starts over."""
     try:
         with open(STALL_STATE_FILE) as f:
-            state = json.load(f)
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
+            saved = json.load(f)
+        return {h: c for h, c in saved.items()
+                if isinstance(c, dict)
+                and all(isinstance(c.get(k), int) for k in CLOCK_KEYS)}
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
-def save_stall_state(state):
+def save_clocks(clocks):
     try:
+        if not clocks:
+            STALL_STATE_FILE.unlink(missing_ok=True)
+            return
+        STALL_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = STALL_STATE_FILE.with_suffix(".tmp")
         with open(tmp, "w") as f:
-            json.dump(state, f)
+            json.dump(clocks, f)
         tmp.replace(STALL_STATE_FILE)
     except OSError as e:
-        print(f"[auto-blocklist] could not persist stall state: {e}",
+        print(f"[auto-blocklist] could not save the stall clocks: {e}",
               file=sys.stderr)
 
 
-def stall_strike(rec, now, state) -> bool:
-    """Two-strike gate. Registers/refreshes the candidate in `state`;
-    returns True only when this download was already condemned
-    >= STALL_PERSIST_MIN ago with sizeleft unchanged since."""
-    dl_id = str(rec.get("downloadId") or f"row-{rec['id']}")
-    sizeleft = rec.get("sizeleft") or 0
-    now_ts = now.timestamp()
-    prev = state.get(dl_id)
-    if prev and prev.get("sizeleft") == sizeleft:
-        return (now_ts - prev.get("first_seen", now_ts)) >= STALL_PERSIST_MIN * 60
-    # New candidate, or it made progress since last time — (re)start the clock.
-    state[dl_id] = {"first_seen": now_ts, "sizeleft": sizeleft}
+def advance(prev, t, online):
+    """One torrent's clocks after this run, in seconds it really ran.
+
+    quiet: since its last new byte. crawl: since it last gained CRAWL_GAIN of
+    its size, measured from `mark`. An interval counts only if the torrent was
+    running, with the VPN up, at both ends of it. A torrent that was added
+    again or lost its files starts over: it gets its full time.
+    """
+    added = int(t.get("added_on") or 0)
+    active = int(t.get("time_active") or 0)
+    have = int(t.get("completed") or 0)
+    size = int(t.get("size") or 0)
+    counting = bool(online and t.get("state") in RUNNING_STATES)
+    # Under CRAWL_GAIN is only the unfinished pieces a restart forgets.
+    if (prev is None or prev["added"] != added
+            or (size > 0 and prev["have"] - have >= size * CRAWL_GAIN)):
+        return {"added": added, "active": active, "counting": counting,
+                "have": have, "mark": have, "quiet": 0, "crawl": 0}
+    # max(): a killed qBittorrent forgets up to an hour of time_active.
+    ran = max(0, active - prev["active"]) if counting and prev["counting"] else 0
+    mark = min(prev["mark"], have)
+    crawl = prev["crawl"] + ran
+    if size > 0 and have - mark >= size * CRAWL_GAIN:
+        mark, crawl = have, 0
+    return {"added": added, "active": active, "counting": counting,
+            "have": have, "mark": mark,
+            "quiet": 0 if have > prev["have"] else prev["quiet"] + ran,
+            "crawl": crawl}
+
+
+def share_done(t) -> float:
+    size = int(t.get("size") or 0)
+    return int(t.get("completed") or 0) / size if size > 0 else 0.0
+
+
+def watch_stalls(clocks, qbit, online):
+    """Advance every unfinished torrent's clocks. Returns (dead, crawling):
+    hashes to swap now, and hashes to swap if there is another copy, longest
+    stuck first."""
+    unfinished = {h: t for h, t in qbit["torrents"].items() if share_done(t) < 1}
+    for h in set(clocks) - set(unfinished):
+        del clocks[h]
+    dead, crawling = set(), []
+    for h, t in unfinished.items():
+        c = clocks[h] = advance(clocks.get(h), t, online)
+        done = share_done(t)
+        if c["quiet"] or c["crawl"]:
+            print(f"[auto-blocklist] watching {h[:6]}: {t.get('state')}, {done:.0%}, "
+                  f"nothing new for {c['quiet'] // 60} min, under "
+                  f"{CRAWL_GAIN:.0%} gained in {c['crawl'] // 60} min")
+        if not c["counting"]:
+            continue
+        if done <= NEARLY_NOTHING and c["quiet"] >= QUIET_LIMIT_S:
+            dead.add(h)
+        elif c["crawl"] >= CRAWL_LIMIT_S:
+            crawling.append(h)
+    crawling.sort(key=lambda h: -clocks[h]["crawl"])
+    return dead, crawling
+
+
+def download_hash(rec) -> str:
+    return str(rec.get("downloadId") or "").lower()
+
+
+def has_alternative(releases, title, pack=False, by_hand=()) -> bool:
+    """Whether the *arr would take one of these once the stuck copy is gone.
+    The same upload listed by another site is the same stuck copy, and one
+    episode (Sonarr lists them for a season too) is no substitute for a pack.
+    by_hand: ids of sites the *arr lists but never picks from by itself."""
+    def plain(text):
+        return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+    for r in releases if isinstance(releases, list) else []:
+        if not isinstance(r, dict) or plain(r.get("title")) == plain(title):
+            continue
+        if pack and not r.get("fullSeason"):
+            continue
+        if r.get("indexerId") in by_hand:
+            continue
+        reasons = r.get("rejections") or []
+        if not r.get("rejected") or (
+                reasons and all(QUEUE_RE.search(str(x)) for x in reasons)):
+            return True
     return False
 
 
-def condemn(rec, now, stall_state):
-    """Return a reason string if this record should be reaped, else None.
+def release_query(rows) -> str:
+    """The *arr's own search for what this download was meant to be."""
+    first = rows[0]
+    if "movieId" in first:
+        return f"/release?movieId={first['movieId']}"
+    if len(rows) == 1:
+        return f"/release?episodeId={first['episodeId']}"
+    return f"/release?seriesId={first['seriesId']}&seasonNumber={first['seasonNumber']}"
 
-    Mutates stall_state (candidate registration) as a side effect.
-    """
-    if (rec.get("trackedDownloadStatus") == "warning"
-            and message_matches_bad_signature(rec.get("statusMessages"))):
-        return "bad-signature"
-    if is_stall_shaped(rec, now) and stall_strike(rec, now, stall_state):
-        return "dead-swarm stall"
+
+def look_for_swap(clocks, crawling, queues):
+    """The one part-way download to swap this run, as a hash, or None.
+    queues: [(base, key, records)]. Asks for at most one download per run."""
+    for h in crawling:
+        for base, key, records in queues:
+            rows = [r for r in records if download_hash(r) == h]
+            if not rows:
+                continue
+            clock = clocks[h]
+            try:
+                by_hand = {i["id"] for i in api(base, key, "GET", "/indexer") or []
+                           if not i.get("enableAutomaticSearch")}
+                found = has_alternative(
+                    api(base, key, "GET", release_query(rows), timeout=LOOK_TIMEOUT_S),
+                    rows[0].get("title"), pack=len(rows) > 1, by_hand=by_hand)
+            except (*NET_ERRORS, KeyError) as e:
+                print(f"[auto-blocklist] {h[:6]} is stuck part-way; couldn't look "
+                      f"for another copy: {e}", file=sys.stderr)
+                clock["crawl"] = CRAWL_LIMIT_S - LOOK_AGAIN_S
+                return None
+            if found:
+                return h
+            print(f"[auto-blocklist] {h[:6]} is stuck part-way, and there is no "
+                  "other copy yet: keeping it")
+            clock["crawl"], clock["mark"] = 0, clock["have"]
+            return None
     return None
 
 
-def stall_shaped_ids(records, now):
-    """downloadIds of every currently stall-shaped record (for state pruning)."""
-    return {str(r.get("downloadId") or f"row-{r['id']}")
-            for r in records if is_stall_shaped(r, now)}
+def condemn(rec, stuck):
+    """Return a reason string if this record should go, else None.
+    stuck: {hash: reason}."""
+    if (rec.get("trackedDownloadStatus") == "warning"
+            and message_matches_bad_signature(rec.get("statusMessages"))):
+        return "bad-signature"
+    return stuck.get(download_hash(rec))
 
 
-def radarr_pass(now, stall_state):
-    """Returns the set of currently stall-shaped downloadIds, or None if the
-    service could not be observed (state pruning must then be skipped)."""
-    key = env_var("RADARR_API_KEY")
+def fetch_queue(name, base, path):
+    """(base, key, records), or None when there is nothing to work with."""
+    key = env_var(f"{name.upper()}_API_KEY")
     if not key:
-        print("[auto-blocklist] RADARR_API_KEY missing from .env; skipping radarr",
-              file=sys.stderr)
-        return set()
-
+        # Boxes provisioned before Sonarr existed have no SONARR_API_KEY.
+        print(f"[auto-blocklist] {name.upper()}_API_KEY missing from .env; "
+              f"skipping {name}")
+        return None
     try:
-        q = api(RADARR_BASE, key, "GET",
-                "/queue?includeUnknownMovieItems=true&pageSize=200")
+        q = api(base, key, "GET", path)
     except NET_ERRORS as e:
         # OSError, not just urllib.error.URLError. urlopen only wraps failures
         # it hits while ESTABLISHING the connection; a reset part-way through
@@ -252,29 +361,29 @@ def radarr_pass(now, stall_state):
         # which is an OSError but not a URLError, so it escaped this handler
         # and the unit exited 1.
         #
-        # That is a real state on this box: Radarr shares Gluetun's network
-        # namespace and gets recreated whenever the tunnel cycles or the
-        # storage-attach unit re-links the stack. If this timer happens to fire
-        # inside that window it dies, and systemd then reports the unit as
-        # failed until the next run up to 15 minutes later — long enough for
-        # verify_box to call an otherwise healthy box NOT SHIPPABLE. Observed
-        # three times in one session. URLError is an OSError subclass, so this
-        # still covers everything the narrower clause did.
-        print(f"[auto-blocklist] Radarr unreachable: {e}", file=sys.stderr)
+        # That is a real state on this box: the *arrs share Gluetun's network
+        # namespace, get recreated whenever the tunnel cycles or the
+        # storage-attach unit re-links the stack, and are stopped for every
+        # movie on a 2 GB box. systemd then reports the unit as failed until
+        # the next run up to 15 minutes later — long enough for verify_box to
+        # call an otherwise healthy box NOT SHIPPABLE.
+        print(f"[auto-blocklist] {name.capitalize()} unreachable: {e}",
+              file=sys.stderr)
         return None
+    return base, key, (q.get("records") or []) if q else []
 
-    records = q.get("records", []) if q else []
-    seen = stall_shaped_ids(records, now)
+
+def radarr_pass(key, records, stuck):
     suspects = []
     for r in records:
-        reason = condemn(r, now, stall_state)
+        reason = condemn(r, stuck)
         if reason:
             suspects.append((r, reason))
 
     if not suspects:
         print(f"[auto-blocklist] radarr: {len(records)} queue items, "
               "0 condemned — nothing to do")
-        return seen
+        return
 
     print(f"[auto-blocklist] radarr: {len(suspects)} item(s) to blocklist:")
     affected_movie_ids = set()
@@ -317,8 +426,6 @@ def radarr_pass(now, stall_state):
         except Exception as e:
             print(f"  ✗ search failed: {e}", file=sys.stderr)
 
-    return seen
-
 
 def sonarr_search_already_active(key, series_id, season) -> bool:
     """Cheap idempotence guard against a double-grab: skip firing a
@@ -343,34 +450,17 @@ def sonarr_search_already_active(key, series_id, season) -> bool:
     return False
 
 
-def sonarr_pass(now, stall_state):
-    """Returns the set of currently stall-shaped downloadIds, or None if the
-    service could not be observed (state pruning must then be skipped)."""
-    key = env_var("SONARR_API_KEY")
-    if not key:
-        print("[auto-blocklist] SONARR_API_KEY missing from .env; skipping sonarr")
-        return set()
-
-    try:
-        q = api(SONARR_BASE, key, "GET",
-                "/queue?includeUnknownSeriesItems=true&pageSize=200")
-    except NET_ERRORS as e:
-        # Same netns story as Radarr above — Sonarr rides gluetun too.
-        print(f"[auto-blocklist] Sonarr unreachable: {e}", file=sys.stderr)
-        return None
-
-    records = q.get("records", []) if q else []
-    seen = stall_shaped_ids(records, now)
+def sonarr_pass(key, records, stuck):
     suspects = []
     for r in records:
-        reason = condemn(r, now, stall_state)
+        reason = condemn(r, stuck)
         if reason:
             suspects.append((r, reason))
 
     if not suspects:
         print(f"[auto-blocklist] sonarr: {len(records)} queue items, "
               "0 condemned — nothing to do")
-        return seen
+        return
 
     # A season pack is one row PER EPISODE sharing a downloadId; deleting
     # any one row cancels the whole download (siblings then 404 by
@@ -424,25 +514,30 @@ def sonarr_pass(now, stall_state):
         except Exception as e:
             print(f"  ✗ search failed: {e}", file=sys.stderr)
 
-    return seen
-
 
 def main() -> int:
-    now = datetime.now(timezone.utc)
-    stall_state = load_stall_state()
-    seen_radarr = radarr_pass(now, stall_state)
-    seen_sonarr = sonarr_pass(now, stall_state)
+    radarr = fetch_queue("radarr", RADARR_BASE,
+                         "/queue?includeUnknownMovieItems=true&pageSize=200")
+    sonarr = fetch_queue("sonarr", SONARR_BASE,
+                         "/queue?includeUnknownSeriesItems=true&pageSize=200")
+    queues = [q for q in (radarr, sonarr) if q]
 
-    # Prune candidates that are no longer stall-shaped anywhere (they
-    # recovered, finished, or were removed) — but only when BOTH services
-    # were actually observed this run; an unreachable service must not
-    # cause its candidates' clocks to reset.
-    if seen_radarr is not None and seen_sonarr is not None:
-        keep = seen_radarr | seen_sonarr
-        for k in list(stall_state):
-            if k not in keep:
-                del stall_state[k]
-    save_stall_state(stall_state)
+    stuck = {}
+    qbit = read_qbit()
+    if qbit is not None:  # else the clocks wait, as saved
+        clocks = load_clocks()
+        dead, crawling = watch_stalls(
+            clocks, qbit, qbit["connected"] and tunnel_healthy())
+        stuck = {h: "nothing arrived" for h in dead}
+        swap = look_for_swap(clocks, crawling, queues)
+        if swap:
+            stuck[swap] = "stuck part-way, and there is another copy"
+        save_clocks(clocks)
+
+    if radarr:
+        radarr_pass(radarr[1], radarr[2], stuck)
+    if sonarr:
+        sonarr_pass(sonarr[1], sonarr[2], stuck)
     return 0
 
 

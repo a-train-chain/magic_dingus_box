@@ -153,6 +153,10 @@ def clone(t):
     seed(box / "build/data")
     for i, name in enumerate(COMMITTED):
         (box / "data" / name).chmod(0o600 + i * 0o20)
+    # Hashes of the source's unfinished downloads: off the image, back after.
+    stall = t / "unused/var/lib/magic-dingus/stall_watch.json"
+    stall.parent.mkdir(parents=True)
+    stall.write_text("{}")
     before = {n: ((box / "data" / n).read_bytes(), (box / "data" / n).stat().st_mode & 0o777)
               for n in COMMITTED}
     prepare = read("scripts/golden_image/prepare_for_cloning.sh")
@@ -188,12 +192,14 @@ source {shlex.quote(str(t / "paths.sh"))}
 ''')
     absent(box / "data")
     absent(box / "build/data")
+    assert not stall.exists()
     assert (box / "data/owner_settings.json").read_text() == "owner preference\n"
     # The existing manifest restore runs before services restart in restore.
     shell(t, f'source {lib}\nmdb_copy_back_stash {shlex.quote(str(t / "stash"))}\n')
     for name in COMMITTED:
         restored = box / "data" / name
         assert (restored.read_bytes(), restored.stat().st_mode & 0o777) == before[name], f"lost source ownership: {name}"
+    assert stall.read_text() == "{}"
     absent(box / "data", tuple(n for n in NAMES if n not in COMMITTED))
     absent(box / "build/data")
 
@@ -211,7 +217,12 @@ def first_boot(t):
     src = read("scripts/golden_image/first_boot.sh")
     body = re.search(r"^step_wipe_personal_data\(\) \{\n.*?^\}", src, re.M | re.S).group()
     body = body.replace("/home/magic/", str(t / "unused/home/magic") + "/")
+    state = t / "unused/var/lib/magic-dingus"
+    state.mkdir(parents=True)
+    (state / "stall_watch.json").touch()
+    body = body.replace("/var/lib/magic-dingus/", f"{state}/")
     shell(t, f'INSTALL_DIR={shlex.quote(str(install))}\nDATA_DIR="$INSTALL_DIR/magic_dingus_box_cpp/data"\nBUILD_DATA_DIR="$INSTALL_DIR/magic_dingus_box_cpp/build/data"\n{body}\nstep_wipe_personal_data\n')
+    assert not (state / "stall_watch.json").exists()
     for data in (box / "data", box / "build/data"):
         absent(data)
         assert (data / "owner_settings.json").exists()
@@ -224,7 +235,12 @@ def golden(t):
     src = read("scripts/golden_image/prepare_golden_image.sh")
     # Run the complete existing Step 4 data cleanup boundary (no root paths).
     body = src.split('di_count=0\n', 1)[1].split('# Step 5:', 1)[0]
+    state = t / "unused/var/lib/magic-dingus"
+    state.mkdir(parents=True)
+    (state / "stall_watch.json").touch()
+    body = body.replace("/var/lib/magic-dingus/", f"{state}/")
     shell(t, f'INSTALL_DIR={shlex.quote(str(box))}\nCPP_DIR="$INSTALL_DIR"\nDATA_DIR="$CPP_DIR/data"\nRED=\nGREEN=\nDIM=\nNC=\ndi_count=0\n{body}\n')
+    assert not (state / "stall_watch.json").exists()
     for data in (box / "data", box / "build/data"):
         absent(data)
         assert (data / "owner_settings.json").exists()

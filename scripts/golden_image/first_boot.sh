@@ -1089,6 +1089,8 @@ for d in "$DATA_DIR" "$BUILD_DATA_DIR"; do
           "${d}/qbit_paused_by_kiosk.services" "${d}/qbit_paused_by_kiosk.services.tmp" \
           "${d}/qbit_paused_by_kiosk.services.claims" "${d}/qbit_paused_by_kiosk.services.claims.tmp"
 done
+# Hashes of the source's downloads in progress. prepare removes it too.
+rm -f /var/lib/magic-dingus/stall_watch.json
 
 for d in "$DATA_DIR" "$BUILD_DATA_DIR"; do
     [[ -d "$d" ]] || continue

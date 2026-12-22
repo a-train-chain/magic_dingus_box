@@ -677,6 +677,8 @@ SECRET_PATHS=(
     "/opt/magic_dingus_box/services/config/gluetun/auth/**"
     "/var/lib/magic-dingus/vpn_recovery/**"
     "/opt/magic_dingus_box/config/vpn_recovery.json*"
+    # Hashes of downloads in progress (auto_blocklist_stuck_warnings.py).
+    "/var/lib/magic-dingus/stall_watch.json"
     # Owner repair/deploy snapshots contain the same private keys as .env.
     # Keep them off the image and restore every original on the source.
     "/var/backups/mdb-vpn-recovery-*/**"

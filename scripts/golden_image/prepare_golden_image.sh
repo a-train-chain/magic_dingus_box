@@ -296,6 +296,8 @@ for d in "$DATA_DIR" "${CPP_DIR}/build/data"; do
           "${d}/qbit_paused_by_kiosk.services" "${d}/qbit_paused_by_kiosk.services.tmp" \
           "${d}/qbit_paused_by_kiosk.services.claims" "${d}/qbit_paused_by_kiosk.services.claims.tmp"
 done
+# Hashes of downloads in progress (auto_blocklist_stuck_warnings.py).
+rm -f /var/lib/magic-dingus/stall_watch.json
 
 while IFS= read -r -d '' di_file; do
     rm -f "$di_file"
