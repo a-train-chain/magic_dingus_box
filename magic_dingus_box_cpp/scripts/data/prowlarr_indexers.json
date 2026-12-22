@@ -1503,6 +1503,7 @@
         "supportsRedirect": false,
         "supportsPagination": false,
         "appProfileId": 1,
+        "app_profile": "Manual only",
         "protocol": "torrent",
         "privacy": "public",
         "capabilities": {

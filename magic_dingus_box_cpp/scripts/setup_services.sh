@@ -1504,6 +1504,13 @@ fi
 # tagged ones (Demonoid, EZTV, Internet Archive, Magnetz, Torrent
 # Downloads, TorrentDownload) route through Step 12's FlareSolverr.
 #
+# TorrentDownload is `"app_profile": "Manual only"` (owner decision,
+# 2026-12-22): on the reference box 5 of its 11 grabs arrived, against 54 of
+# 54 from the other sites, because its seeder counts are often made up. The
+# *arrs still list it in "Pick a source" but never pick from it themselves.
+# It has to be a Prowlarr app profile: the full sync to Radarr/Sonarr
+# overwrites the three switches there.
+#
 # Match by name (server-assigned ids vary). We treat enable + tags +
 # fields as the "owned" fields; if any drift, PUT to reset. URL lists
 # (`indexerUrls`, `legacyUrls`) and capabilities aren't owned — those
@@ -1548,12 +1555,25 @@ def fields_to_dict(fields):
 def resolve_tags(desired):
     return sorted(LABEL_TO_ID[lbl] for lbl in desired.get("tags_by_label", []) if lbl in LABEL_TO_ID)
 
+def manual_profile_id(name):
+    # Ids vary per box. Created once, with the standard profile's seeder floor.
+    profiles = http("GET", "/appprofile") or []
+    for p in profiles:
+        if p["name"] == name:
+            return p["id"]
+    return http("POST", "/appprofile", {
+        "name": name, "enableRss": False, "enableAutomaticSearch": False,
+        "enableInteractiveSearch": True,
+        "minimumSeeders": profiles[0]["minimumSeeders"] if profiles else 1})["id"]
+
 def shape_payload(desired):
-    # Strip diff-friendly metadata (`tags_by_label`, fixture-only id,
-    # `added` timestamp) and replace with id-based `tags`.
+    # Strip diff-friendly metadata (`tags_by_label`, `app_profile`,
+    # fixture-only id, `added` timestamp) and replace with ids.
     payload = {k: v for k, v in desired.items()
-               if k not in ("tags_by_label", "id", "added")}
+               if k not in ("tags_by_label", "app_profile", "id", "added")}
     payload["tags"] = resolve_tags(desired)
+    if "app_profile" in desired:
+        payload["appProfileId"] = manual_profile_id(desired["app_profile"])
     return payload
 
 def match(live, desired_payload):
@@ -1592,7 +1612,6 @@ created, updated, unchanged, skipped = [], [], [], []
 enabled_ok, enabled_failed = [], []
 for desired in desired_indexers:
     name = desired["name"]
-    payload = shape_payload(desired)
     # A single indexer must not sink the whole provisioning run. The
     # common failure is a Cardigann definitionName that Prowlarr's
     # upstream repo has since removed (e.g. "demonoid-clone" 404'd on
@@ -1602,13 +1621,17 @@ for desired in desired_indexers:
     # warning, not a fatal. The active indexers that the smoke test
     # asserts on are unaffected because they still exist upstream.
     try:
+        payload = shape_payload(desired)
         if name in live_by_name:
             live = live_by_name[name]
             if match(live, payload):
                 unchanged.append(name)
             else:
                 payload["id"] = live["id"]
-                http("PUT", "/indexer/%d" % live["id"], payload)
+                # Moving a site to its profile must not depend on the site
+                # answering Prowlarr's test-on-save.
+                force = "?forceSave=true" if "app_profile" in desired else ""
+                http("PUT", "/indexer/%d%s" % (live["id"], force), payload)
                 updated.append(name)
         else:
             http("POST", "/indexer", payload)
@@ -2058,6 +2081,15 @@ def build_settings(prowlarr_indexer_id):
         "multiLanguages": [],
     }
 
+# The switches the sync would have set, from the indexer's app profile.
+profiles = {p["id"]: p for p in
+            http_get("http://localhost:9696/api/v1/appprofile", prowlarr_key)}
+
+def switches(p):
+    prof = profiles.get(p.get("appProfileId"), {})
+    return tuple(int(prof.get(k, True)) for k in
+                 ("enableRss", "enableAutomaticSearch", "enableInteractiveSearch"))
+
 # 5) INSERT directly. We open the DB even while Radarr is running — SQLite
 #    handles concurrent writes via WAL/lock — but we restart Radarr
 #    afterwards so its in-memory indexer cache reloads.
@@ -2079,7 +2111,7 @@ for p in missing:
         "Torznab",
         settings_json,
         "TorznabSettings",
-        1, 1, 1,           # all three enable flags on
+        *switches(p),
         25,                # default priority
         "[]",              # no tags
         0,                 # no specific download client

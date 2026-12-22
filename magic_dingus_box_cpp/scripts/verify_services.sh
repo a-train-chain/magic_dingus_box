@@ -34,13 +34,12 @@ ENV_FILE="${SERVICES_DIR}/.env"
 # scripts/data/prowlarr_indexers.json — keep in sync if that fixture
 # changes). Listed here explicitly so this script catches drift in
 # either direction (missing fixture entries OR sync-skipped indexers).
-# Reference copy only: check_radarr_indexers() passes the same five names
+# Reference copy only: check_radarr_indexers() passes the same four names
 # to its Python block inline — change both together.
 # shellcheck disable=SC2034  # reference list, see above
 EXPECTED_ENABLED_INDEXERS=(
     "LimeTorrents"
     "The Pirate Bay"
-    "TorrentDownload"
     "YTS"
     "Knaben"
 )
@@ -174,7 +173,10 @@ import json, re, sys
 # "enabled" when its automatic-search flag is on — that's the flag
 # that actually gates Radarr's grab pipeline for the kiosk's flow.
 SUFFIX_RE = re.compile(r"\s*\((?:Prowlarr|Jackett)\)\s*$", re.I)
-expected = ["LimeTorrents", "The Pirate Bay", "TorrentDownload", "YTS", "Knaben"]
+expected = ["LimeTorrents", "The Pirate Bay", "YTS", "Knaben"]
+# Picked by hand only since 2026-12-22 (setup_services.sh step 13). A box set
+# up earlier still has it on automatic, and an update doesn't re-run setup.
+either = ["TorrentDownload"]
 data = json.loads(sys.argv[1])
 got_enabled = sorted(
     SUFFIX_RE.sub("", ix["name"])
@@ -182,7 +184,7 @@ got_enabled = sorted(
     if ix.get("enableAutomaticSearch")
 )
 missing = [n for n in expected if n not in got_enabled]
-extra   = [n for n in got_enabled if n not in expected]
+extra   = [n for n in got_enabled if n not in expected + either]
 if not missing and not extra:
     print("OK")
 else:
@@ -193,7 +195,7 @@ else:
 PYEOF
 )
     if [[ "${result}" == "OK" ]]; then
-        pass "All 5 expected indexers enabled in Radarr (LimeTorrents, TPB, TorrentDownload, YTS, Knaben)"
+        pass "All 4 expected indexers enabled in Radarr (LimeTorrents, TPB, YTS, Knaben)"
     else
         fail "Indexer set drift: ${result#FAIL:}"
     fi
@@ -713,6 +715,8 @@ check_no_active_cooldowns() {
     # oneshot (magic-dingus-clear-cooldowns.service) should keep this
     # table clean — if this check fires it means the oneshot didn't run
     # OR new failures piled up since boot (worth investigating).
+    # Only sites Radarr picks from by itself: a cooldown on one that is there
+    # for "Pick a source" (TorrentDownload) stops no download.
     local db="/opt/magic_dingus_box/services/config/radarr/radarr.db"
     if [[ ! -f "${db}" ]]; then
         fail "Radarr DB not found at ${db}"
@@ -723,7 +727,7 @@ check_no_active_cooldowns() {
 import sqlite3
 con = sqlite3.connect('${db}')
 cur = con.cursor()
-cur.execute('SELECT COUNT(*) FROM IndexerStatus WHERE DisabledTill IS NOT NULL')
+cur.execute('SELECT COUNT(*) FROM IndexerStatus s JOIN Indexers i ON i.Id = s.ProviderId WHERE s.DisabledTill IS NOT NULL AND i.EnableAutomaticSearch = 1')
 print(cur.fetchone()[0])
 con.close()
 " 2>/dev/null) || {

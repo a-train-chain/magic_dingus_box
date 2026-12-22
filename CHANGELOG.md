@@ -130,6 +130,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   give up and say "No releases found"; it now waits up to 100 seconds, and
   says so when there was no answer. "Radarr's pick" no longer marks a copy
   Radarr has already turned down.
+- **Stuck downloads are replaced by themselves.** The box only gave up on a
+  copy when nothing at all had arrived. One that stopped part-way, crawled,
+  or never even started stayed in the Queue and blocked every other copy:
+  one film waited 38 hours for a replacement that then took 40 minutes. Now
+  a copy that brings nothing is swapped after about 45 minutes, and one
+  stuck part-way after about 3 hours if another copy exists. Time spent
+  paused for a movie, switched off, or with the VPN down doesn't count.
+- **TorrentDownload is no longer picked automatically.** Barely half of
+  what it offered ever arrived, because its sharer counts are often made
+  up. It is still listed in "Pick a source". New boxes get this at setup;
+  an older box gets it the next time Movies is set up.
 - **Crop settings survive going back to an older version and updating
   again.** Updating from v1.11.0 or earlier — which a box does after a
   rollback — erased every video's Crop setting, because those versions'
