@@ -227,7 +227,8 @@ void MediaBrowserHost::update_movies_startup(bool browse_now) {
         discard_startup_probe_ = false;
     }
     const bool ready = readiness_.movies && (!sonarr_configured_ || readiness_.tv);
-    if (ready || browse_now || timed_out) {
+    if (movies_startup_done(ready, browse_now, timed_out,
+                            state_.media_browser_vpn_healthy.load())) {
         if (timed_out && !ready) ::ui::Toast::show("Movies opened. Library services are still unavailable.");
         LOG_INFO("Movies startup finished in {} ms (Radarr {}, Sonarr {})",
                  std::chrono::duration_cast<std::chrono::milliseconds>(now - *startup_since_).count(),

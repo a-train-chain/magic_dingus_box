@@ -92,6 +92,18 @@ TEST_CASE("Modern TV keeps the shipped precedence: VPN config, then drive, "
             "VPN down: downloads wait, your movies still play");
 }
 
+TEST_CASE("Movies waits for its services only while they can be starting",
+          "[media_browser][gate]") {
+    using media_browser::movies_startup_done;
+    // ready, browse pressed, timed out, vpn healthy
+    REQUIRE_FALSE(movies_startup_done(false, false, false, true));
+    REQUIRE(movies_startup_done(true, false, false, true));
+    REQUIRE(movies_startup_done(false, true, false, true));
+    REQUIRE(movies_startup_done(false, false, true, true));
+    // Nothing is coming while the VPN is down, and the saved lists are there.
+    REQUIRE(movies_startup_done(false, false, false, false));
+}
+
 TEST_CASE("blocked-display row label matches OWNER_GUIDE section 10",
           "[media_browser][gate]") {
     // The exact string the owner reads on the TV, documented in

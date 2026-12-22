@@ -42,6 +42,14 @@ inline std::string movies_startup_estimate(std::chrono::seconds elapsed) {
 }
 
 
+// When the "Starting up" screen gives way to Browse. With the VPN known to be
+// down nothing is starting, so there is nothing to wait for: the screens open
+// on the last known lists (saved_lists.h).
+constexpr bool movies_startup_done(bool ready, bool browse_now, bool timed_out,
+                                   bool vpn_healthy) {
+    return ready || browse_now || timed_out || !vpn_healthy;
+}
+
 // True when the display mode's logical canvas can host the Media
 // Browser's fixed 1280x720 layout.
 constexpr bool display_supports_media_browser(bool crt_native) {
