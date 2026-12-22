@@ -48,6 +48,12 @@ credential check that counts: it reads the artifact, not the live
 filesystem, and a deleted file is absent from the filesystem while fully
 present in the image. Do not ship an image that has not passed it.
 
+**The source box must run `main`, not a local build with the private
+station.** Sold boxes never carry it (owner decision, 2026-12-22), so
+`prepare_for_cloning.sh` refuses while its files, or an app built with it,
+are on the card. Deploy `main` with `--build`, clone, then put the local
+build back.
+
 To dry-run (walk through the prepare/restore steps without actually dd'ing):
 
 ```bash
