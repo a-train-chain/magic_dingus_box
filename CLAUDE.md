@@ -870,12 +870,23 @@ catch-up).
   `mdb-timeout.conf`, the missing-search `mdb-boot-delay.conf`) are removed
   by the converge once each unit matches the tree — one of them, an empty
   `OnBootSec=` that resets EVERY trigger, stopped the missing-search timer
-  for 10 days (2026-10-14). No container `mem_limit`s, deliberately:
-  measured on a 2 GB Pi 5 (2026-10-03) Byparr idles at ~10 MB but peaks
-  at 762 MB inside a Cloudflare challenge (a cap breaks the indexers
-  behind it), and qBittorrent's ~1 GB peak is reclaimable page cache.
-  Instead compose ranks them for the OOM killer: Byparr
-  `oom_score_adj: 800`, qBittorrent `300`, kiosk `-500`.
+  for 10 days (2026-10-14).
+- **Byparr is the one capped container** (`mem_limit: 700m`,
+  `memswap_limit: 1400m` = RAM + swap). Uncapped, its browser ran a 2 GB
+  Pi 5 out of memory 15 times in five days (2026-12-17 to 21): every
+  >10 s kiosk freeze (13-33 s) and all six watchdog restarts that week
+  were those global OOM kills, set off by opening a film page (the
+  availability search) or the 4 h missing search. The process was always
+  the browser's add-on host at 1.6-2.1 GB. By elimination that is uBlock
+  Origin, which Camoufox force-loads and whose background page is the only
+  one there (the runaway was not reproduced on a test page); the compose
+  entrypoint replaces its manifest with one that runs nothing. Sizes measured on hardware without it: 530 MB for
+  one page, 1250 MB for three at once. qBittorrent stays uncapped (its
+  ~1 GB peak is reclaimable page cache). Ranking for a global OOM: Byparr
+  `oom_score_adj: 800`, qBittorrent `300`, kiosk `-500`. To count kills use
+  `journalctl _TRANSPORT=kernel | grep "Killed process"`; `-k` shows only
+  the current boot. `CONSTRAINT_MEMCG` = contained, `CONSTRAINT_NONE` = the
+  whole box ran out.
 
 ### Quality configuration (3-layer enforcement)
 
