@@ -14,7 +14,7 @@ setup() {
             emit { print }
             emit && /^log "Preflight: secret tripwire clean"/ { exit }
         ' "$TESTS_REPO_ROOT/scripts/golden_image/prepare_for_cloning.sh" \
-            | sed "s|/home/magic|$T/home/magic|g; s|/root|$T/root|g; s|/var/tmp|$T/var/tmp|g"
+            | sed "s|/home/magic|$T/home/magic|g; s|/root|$T/root|g; s|/var/tmp|$T/var/tmp|g; s|/var/backups|$T/var/backups|g"
     } > "$T/preflight.sh"
 }
 
@@ -32,6 +32,23 @@ teardown() { rm -rf "$T"; }
     [[ "$output" == *"$backup"* ]]
     [[ "$output" == *"move them off the SD card"* ]]
     cmp "$backup/code-and-config.tgz" "$T/expected.tgz"
+}
+
+@test "clone refuses a deploy's rollback folder in /var/backups, but not the VPN snapshots" {
+    # 2026-12-21: a rollback folder holding services.env sat here, unseen.
+    vpn="$T/var/backups/mdb-vpn-recovery-20261115"      # stashed and restored later on
+    mkdir -p "$vpn" "$T/var/backups/mdb-vpn-reliability-20261115"
+    touch "$T/var/backups/dpkg.status.0"
+    run bash "$T/preflight.sh"
+    [ "$status" -eq 0 ]
+    backup="$T/var/backups/mdb-install-20261221"
+    mkdir "$backup"
+    printf 'private fixture value\n' > "$backup/services.env"
+    run bash "$T/preflight.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$backup"* ]]
+    [[ "$output" != *"$vpn"* ]]
+    [ -f "$backup/services.env" ]
 }
 
 @test "clone refuses standalone rollback archives for either operator account" {

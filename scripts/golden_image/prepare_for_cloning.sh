@@ -158,6 +158,14 @@ for operator_home in /home/magic /root; do
         fi
     done
 done
+# Rollback copies made before a deploy, services/.env included. The two VPN
+# snapshot folders are known: SECRET_PATHS stashes and restores them.
+for candidate in /var/backups/mdb-*; do
+    case "${candidate##*/}" in
+        mdb-vpn-recovery-*|mdb-vpn-reliability-*) ;;
+        *) TRIPWIRE_HITS+=("$candidate") ;;
+    esac
+done
 shopt -u nullglob
 if [[ ${#TRIPWIRE_HITS[@]} -gt 0 ]]; then
     log "ERROR: secret tripwire — refusing to clone while these exist:"
