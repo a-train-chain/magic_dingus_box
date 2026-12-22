@@ -440,8 +440,8 @@ void BrowseScreen::activate_foryou() {
             // Stale-while-revalidate on ACTIVATION, not just on enter().
             // decide_foryou_entry short-circuits on the cache with no age
             // check, and the TTL was only ever evaluated in enter() — so a
-            // MODE toggle (which reaches here via load_category ->
-            // load_category(ForYou) -> activate_foryou) would show a
+            // MODE toggle (which reaches here via load_category(ForYou) ->
+            // activate_foryou) would show a
             // days-old grid verbatim. The per-mode split makes that far
             // likelier, since the inactive mode's cache ages the whole time
             // the user browses the other one. Same SWR contract as enter():
