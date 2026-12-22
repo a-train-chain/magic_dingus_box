@@ -232,17 +232,23 @@ std::vector<TmdbSearchHit> TmdbClient::search_movie(const std::string& query) {
     return parse_search_response(body);
 }
 
-std::optional<TmdbMovieDetail> TmdbClient::get_movie(int tmdb_id) {
-    // append_to_response=credits gets cast + crew in the same HTTP round-trip,
-    // so DetailScreen can show actors and directors without a second fetch.
+std::string TmdbClient::build_movie_detail_url(const std::string& api_key,
+                                               int tmdb_id) {
+    // append_to_response gets cast + crew (actors and directors on Detail)
+    // and the per-country release dates (whether the film is out at home) in
+    // the same HTTP round-trip.
     // /movie/{id} doesn't accept include_adult; instead parse_movie_detail
     // returns nullopt when the movie's adult flag is true (defense in depth
     // — a user shouldn't be able to land on Detail for an XXX entry by
     // typing a TMDB id directly into anything we add later).
     std::ostringstream url;
-    url << kApiBase << "/movie/" << tmdb_id << "?api_key=" << api_key_
-        << "&append_to_response=credits";
-    auto body = http_get(url.str());
+    url << kApiBase << "/movie/" << tmdb_id << "?api_key=" << api_key
+        << "&append_to_response=credits,release_dates";
+    return url.str();
+}
+
+std::optional<TmdbMovieDetail> TmdbClient::get_movie(int tmdb_id) {
+    auto body = http_get(build_movie_detail_url(api_key_, tmdb_id));
     if (body.empty()) return std::nullopt;
     return parse_movie_detail(body);
 }
@@ -746,6 +752,26 @@ std::optional<TmdbMovieDetail> TmdbClient::parse_movie_detail(const std::string&
     d.release_date = root.get("release_date", "").asString();
     d.year = extract_year(d.release_date);
     d.original_language = root.get("original_language", "").asString();
+
+    // release_dates.results[].release_dates[]: one list per country. Type 4 is
+    // digital, 5 disc, 6 TV; 1-3 are the premiere and cinemas.
+    const auto& by_country = root["release_dates"];
+    if (by_country.isObject() && by_country["results"].isArray()) {
+        for (const auto& country : by_country["results"]) {
+            if (!country.isObject() || !country["release_dates"].isArray()) continue;
+            for (const auto& release : country["release_dates"]) {
+                if (!release.isObject()) continue;
+                const int type = release.get("type", 0).asInt();
+                if (type < 4 || type > 6) continue;
+                const std::string day =
+                    release.get("release_date", "").asString().substr(0, 10);
+                if (day.empty()) continue;
+                if (d.home_release_date.empty() || day < d.home_release_date) {
+                    d.home_release_date = day;
+                }
+            }
+        }
+    }
 
     // Genres: array of {id, name}. We only need names for display.
     const auto& genres = root["genres"];

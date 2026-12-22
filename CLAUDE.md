@@ -635,7 +635,7 @@ The Media Browser is a sub-mode of the kiosk that provides movie discovery, down
 
 - TMDB → BrowseScreen / SearchScreen (movie discovery)
 - Radarr → DetailScreen (library state, queue management). An unanswered library read is never "not in your library" (`decide_library_verdict`): the page uses the last list Radarr gave it, else shows CHECKING YOUR LIBRARY with no buttons, and re-asks every 2 s until answered. Radarr is stopped for every FullPause movie, so this is the normal state for the 20-40 s after one
-- Prowlarr → AVAILABILITY readout on Detail (release-search seeders, async background thread)
+- Prowlarr → AVAILABILITY readout on Detail (release-search seeders, async background thread). Counts only what `release_playability.h` says this box can play, and gives way to "Not out at home yet" when `detail_logic.h` `not_out_at_home()` says so (TMDB `release_dates` types 4-6, else 90 days after cinemas; never on missing data or an unset clock)
 - qBittorrent → QueueScreen live overlay (real-time progress; Radarr's queue cache is 30-60s stale)
 - Gluetun → VPN tunnel for all torrent traffic with NAT-PMP port forwarding
 - GStreamer playbin → PlaybackScreen (hardware H.264 decode on Pi 4, software decode on Pi 5, software HEVC fallback on both)

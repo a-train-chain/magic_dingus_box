@@ -64,12 +64,8 @@ ReleasePickerScreen::~ReleasePickerScreen() {
     // Bump generation so any in-flight worker sees its result is stale
     // and bails before publishing, then join every spawned worker so a
     // worker mid-CURL doesn't outlive the screen and segfault on
-    // pending_rows_ assignment. Worst-case wait is bounded by Radarr's
-    // own /api/v3/release timeout (typical 14-25s, hard cap from
-    // RadarrClient::Config::timeout_secs); in practice load workers
-    // are joined synchronously when the user backs out of the picker
-    // before results land — load_state_ is already Idle by then so
-    // there's nothing to race against.
+    // pending_rows_ assignment. The wait can be as long as Radarr's release
+    // search (100 s); the kiosk never gets here, since main() ends in _exit().
     load_generation_.fetch_add(1);
     load_workers_.join_all();
     // The grab worker publishes into members; bounded by the 5 s client
@@ -106,7 +102,7 @@ void ReleasePickerScreen::load_async(int radarr_movie_id,
                  radarr_movie_id, movie_title_, gen);
 
     // Reap finished workers (instant joins only — never wait on one that
-    // is still inside Radarr's up-to-45 s interactive search). A stale
+    // is still inside Radarr's up-to-100 s interactive search). A stale
     // worker's result is discarded by the generation check, so letting it
     // run to completion in the background costs nothing but a thread.
     load_workers_.reap();
@@ -147,24 +143,18 @@ void ReleasePickerScreen::run_load(int gen, int radarr_movie_id) {
         return gen != load_generation_.load();
     };
 
-    std::vector<Json::Value> json_releases;
-    try {
-        json_releases = radarr_.get_releases_for_movie(radarr_movie_id);
-    } catch (...) {
-        // Defensive: RadarrClient's HTTP layer returns an empty vector
-        // on transport failure rather than throwing, but networking
-        // surprises happen. Treat any throw as Failed.
-        if (!stale()) {
-            load_state_.store(LoadState::Failed);
-            spdlog::warn("[release_picker] load gen={} threw; marking Failed",
-                         gen);
-        }
-        return;
-    }
+    // nullopt: no answer (a slow site outlasted the timeout, Radarr is down).
+    // That is not "none found". A throw becomes Failed in load_async().
+    const auto json_releases = radarr_.get_releases_for_movie(radarr_movie_id);
 
     if (stale()) {
         spdlog::info("[release_picker] load gen={} stale after Radarr; "
                      "discarding", gen);
+        return;
+    }
+    if (!json_releases) {
+        load_state_.store(LoadState::Failed);
+        spdlog::warn("[release_picker] load gen={}: no answer from Radarr", gen);
         return;
     }
 
@@ -172,38 +162,10 @@ void ReleasePickerScreen::run_load(int gen, int radarr_movie_id) {
     // DetailScreen::do_pick_source used to do synchronously — moved here
     // so the parsing happens on the worker thread along with the HTTP.
     std::vector<ReleaseCandidate> candidates;
-    candidates.reserve(json_releases.size());
-    for (const auto& r : json_releases) {
+    candidates.reserve(json_releases->size());
+    for (const auto& r : *json_releases) {
         if (!r.isObject()) continue;  // .get() on a non-object throws
-        ReleaseCandidate c;
-        c.title        = r.get("title", "").asString();
-        c.indexer      = r.get("indexer", "").asString();
-        c.indexer_id   = r.get("indexerId", 0).asInt();
-        c.guid         = r.get("guid", "").asString();
-        c.download_url = r.get("downloadUrl", "").asString();
-        c.seeders      = r.get("seeders", 0).asInt();
-        c.leechers     = r.get("leechers", 0).asInt();
-        c.size_bytes   = r.get("size", 0).asInt64();
-        c.score        = r.get("customFormatScore", 0).asInt();
-        // Cheap title-based parsing for the picker's column badges. Radarr's
-        // /api/v3/release response also carries a structured `quality` block
-        // we could plumb through, but the picker columns only need short
-        // string tags and the title regex covers ~95% of releases without
-        // wiring up a new parser.
-        auto match_first = [](const std::string& h,
-                              std::initializer_list<const char*> ns) {
-            for (auto* n : ns) {
-                if (h.find(n) != std::string::npos) return std::string(n);
-            }
-            return std::string{};
-        };
-        c.codec      = match_first(c.title,
-            {"x264", "x265", "h264", "h265", "AV1", "HEVC"});
-        c.resolution = match_first(c.title,
-            {"720p", "1080p", "2160p", "4K"});
-        c.source     = match_first(c.title,
-            {"BluRay", "WEB-DL", "WEBRip", "HDTV", "BDRip"});
-        candidates.push_back(std::move(c));
+        candidates.push_back(candidate_from_json(r));
     }
 
     // Final stale-check before publishing. If a newer load has fired,
@@ -298,8 +260,7 @@ Screen ReleasePickerScreen::drain_grab_result() {
     }
     // Definite refusal: nothing was queued. Stay on the picker so the user
     // can try a different row.
-    ::ui::Toast::show("Grab failed \xE2\x80\x94 Radarr refused it; try "
-                      "another release");
+    ::ui::Toast::show("Couldn't get that one \xE2\x80\x94 try another");
     return Screen::ReleasePicker;
 }
 
@@ -386,7 +347,7 @@ Screen ReleasePickerScreen::handle_input(
             // finished and this join is instant.
             if (grab_worker_.joinable()) grab_worker_.join();
             grab_in_flight_.store(true, std::memory_order_release);
-            ::ui::Toast::show("Sending to Radarr\xE2\x80\xA6");
+            ::ui::Toast::show("Asking for that download\xE2\x80\xA6");
             try {
                 grab_worker_ = std::thread(
                     [this, payload = to_release_json(cand)]() {
@@ -432,8 +393,8 @@ void ReleasePickerScreen::render(::ui::Renderer& r, int screen_w, int screen_h) 
                 sub << movie_title_ << "  \xC2\xB7  ";
             }
             sub << (lstate == LoadState::Loading
-                       ? "asking Radarr to scan indexers"
-                       : "load failed")
+                       ? "asking the download sites"
+                       : "no answer")
                 << "  \xC2\xB7  BTN4 back";
             int header_bottom = chrome::draw_screen_header(
                 r, screen_w, "Pick a Source",
@@ -450,20 +411,16 @@ void ReleasePickerScreen::render(::ui::Renderer& r, int screen_w, int screen_h) 
             // we cycle 0/1/2/3 dots at ~500ms so it reads as alive
             // even though the kiosk has no separate spinner widget.
             int sz = th.font_large_size;
-            std::string msg;
+            const StatusText status = status_text(lstate);
+            std::string msg = status.message;
             ::ui::Color msg_color = th.fg;
             if (lstate == LoadState::Loading) {
                 auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - loading_started_at_).count();
                 int dots = static_cast<int>((elapsed_ms / 500) % 4);
                 std::string suffix(static_cast<size_t>(dots), '.');
-                msg = "Loading releases" + suffix;
+                msg += suffix;
             } else {
-                // Failed state — surface a hint that points the user
-                // back to Detail's Search Again button, where they can
-                // retry without the picker's larger interactive scan.
-                msg = "Couldn't load releases \xE2\x80\x94 "
-                      "Radarr unreachable";
                 msg_color = th.highlight2;
             }
             int mw = r.mb_text_width(msg, sz);
@@ -479,13 +436,7 @@ void ReleasePickerScreen::render(::ui::Renderer& r, int screen_w, int screen_h) 
 
             // Sub-message — explanation / hint.
             int sz2 = th.font_medium_size;
-            std::string hint =
-                lstate == LoadState::Loading
-                    ? "Radarr scans every indexer in the pool, this can "
-                      "take 15-25 seconds."
-                    : "Try Search Again on the Detail screen, or check "
-                      "Radarr's connection.";
-            std::string drawn = truncate_to_width(r, hint, sz2,
+            std::string drawn = truncate_to_width(r, status.hint, sz2,
                 static_cast<float>(screen_w) - 2.0f * kPaddingX);
             int hw = r.mb_text_width(drawn, sz2);
             float hx = (static_cast<float>(screen_w)
@@ -589,7 +540,8 @@ void ReleasePickerScreen::render(::ui::Renderer& r, int screen_w, int screen_h) 
     // --- Empty state ------------------------------------------------------
     if (rows_.empty()) {
         int sz = th.font_large_size;
-        std::string msg = "No releases found";
+        const StatusText status = status_text(LoadState::Idle);
+        const std::string& msg = status.message;
         int mw = r.mb_text_width(msg, sz);
         float mx = (w - static_cast<float>(mw)) / 2.0f;
         float my = body_top + body_h / 2.0f
@@ -598,9 +550,7 @@ void ReleasePickerScreen::render(::ui::Renderer& r, int screen_w, int screen_h) 
         r.mb_draw_text(msg, mx, my, sz, th.dim, 0.9f);
 
         int sz2 = th.font_medium_size;
-        std::string hint = "Try Search Again on the Detail screen, "
-                           "or wait for Radarr's next RSS sweep.";
-        std::string drawn = truncate_to_width(r, hint, sz2, w - 2.0f * kPaddingX);
+        std::string drawn = truncate_to_width(r, status.hint, sz2, w - 2.0f * kPaddingX);
         int hw = r.mb_text_width(drawn, sz2);
         float hx = (w - static_cast<float>(hw)) / 2.0f;
         float hy = my + static_cast<float>(sz) * 0.9f

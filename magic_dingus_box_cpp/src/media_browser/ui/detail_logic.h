@@ -266,16 +266,21 @@ inline int detail_poll_interval_ms(DetailPoll poll) {
     return poll == DetailPoll::Library ? 2000 : 9000;
 }
 
-// The library poll's import probe: the FIRST queue row for this movie
-// decides — importing/importPending means the download finished and Radarr
-// is copying it into the library.
-inline bool queue_shows_import(const std::vector<QueueItem>& queue, int radarr_id) {
+// How far a film without a file has got, from Radarr's queue. Unknown = not
+// read yet, or the read failed.
+enum class QueueStage { Unknown, NotQueued, Found, Importing };
+
+// The FIRST queue row for this movie decides — importing/importPending means
+// the download finished and Radarr is copying it into the library.
+inline QueueStage queue_stage(const std::vector<QueueItem>& queue, int radarr_id) {
     for (const auto& qi : queue) {
         if (qi.movie_id != radarr_id) continue;
         return qi.tracked_download_state == "importing" ||
-               qi.tracked_download_state == "importPending";
+                       qi.tracked_download_state == "importPending"
+                   ? QueueStage::Importing
+                   : QueueStage::Found;
     }
-    return false;
+    return QueueStage::NotQueued;
 }
 
 // Draining a quiet library poll. Only ever acts while still awaiting a file
@@ -336,16 +341,76 @@ struct SearchDrainView {
 inline SearchDrainView decide_search_drain(bool ok, bool same_movie) {
     SearchDrainView v;
     if (ok) {
-        if (same_movie) v.banner = "Search triggered";
+        if (same_movie) v.banner = "Looking for a download now";
         return v;
     }
-    if (same_movie) v.banner = "Search failed";
+    if (same_movie) v.banner = "Search didn't start";
     v.toast = true;
     return v;
 }
 
 inline const char* search_failed_toast() {
-    return "Search didn't start \xE2\x80\x94 Radarr didn't answer; try again";
+    return "Search didn't start \xE2\x80\x94 the movie service didn't answer; "
+           "try again";
+}
+
+// Adding starts a search, not a download: whether anything turns up isn't
+// known yet, so the toast doesn't promise it.
+inline std::string added_toast(bool not_out_at_home) {
+    return not_out_at_home ? "Added \xE2\x80\x94 not out at home yet; early "
+                             "downloads are usually fakes"
+                           : "Added \xE2\x80\x94 looking for a download";
+}
+
+// error is RadarrClient's. "HTTP <code>: ..." and its own texts, which all
+// name Radarr, mean it answered; the rest is curl's, meaning it didn't. Trying
+// again is always safe: a film that did get added is refused as owned.
+inline std::string add_failed_message(const std::string& error) {
+    const bool answered = error.empty() || error.rfind("HTTP ", 0) == 0 ||
+                          error.find("Radarr") != std::string::npos;
+    return answered ? "Couldn't add it \xE2\x80\x94 the movie service had a "
+                      "problem with it; try again later"
+                    : "Couldn't add it \xE2\x80\x94 the movie service didn't "
+                      "answer; try again";
+}
+
+// Add pressed before Radarr's quality profiles arrived.
+inline const char* add_not_ready_message() {
+    return "Can't add it yet \xE2\x80\x94 the movie service isn't answering; "
+           "try again soon";
+}
+
+// ---------- Out at home? ----------
+
+// Days since 1970-01-01 for "YYYY-MM-DD...". nullopt when it isn't a date.
+inline std::optional<long> iso_day_number(const std::string& s) {
+    int y = 0, m = 0, d = 0;
+    if (std::sscanf(s.c_str(), "%4d-%2d-%2d", &y, &m, &d) != 3 ||
+        m < 1 || m > 12 || d < 1 || d > 31) {
+        return std::nullopt;
+    }
+    // Civil-to-days: years counted from March, so the leap day comes last.
+    const long yy = m <= 2 ? y - 1 : y;
+    const long era = (yy >= 0 ? yy : yy - 399) / 400;
+    const long yoe = yy - era * 400;
+    const long doy = (153L * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+// True when a film has no home release yet, so what a torrent search finds is
+// almost certainly fake (likely_prerelease_fakes_only is the same question for
+// a film Radarr already holds). today = "YYYY-MM-DD". Never true on missing
+// data, nor on a clock that isn't set yet: the Pi has no battery clock.
+inline bool not_out_at_home(const TmdbMovieDetail& d, const std::string& today) {
+    constexpr int kCinemaDays = 90;    // Radarr's own guess for "released"
+    constexpr int kReissueDays = 365;  // a "first" home date this late isn't one
+    const auto now = iso_day_number(today);
+    if (!now || *now < *iso_day_number("2026-01-01")) return false;
+    const auto cinema = iso_day_number(d.release_date);
+    if (const auto home = iso_day_number(d.home_release_date)) {
+        return *home > *now && (!cinema || *now - *cinema < kReissueDays);
+    }
+    return cinema && *now - *cinema < kCinemaDays;
 }
 
 // ---------- Text ----------
@@ -493,27 +558,44 @@ struct AvailabilityView {
     float alpha = 0.85f;
 };
 
-// error is only read for Failed, summary only for Ready — the screen passes
-// what it peeked for that state.
+// summary is only read for Ready. One line: 55 characters fit a 4:3 screen.
 inline AvailabilityView availability_view(ProwlarrClient::State state,
-                                          const std::string& error,
-                                          const std::optional<ReleaseSummary>& summary) {
+                                          const std::optional<ReleaseSummary>& summary,
+                                          bool not_out_at_home) {
     AvailabilityView v;
+    if (not_out_at_home) {
+        // Whatever the search finds: seeders in green would sell a fake.
+        v.body = "Not out at home yet  \xE2\x80\xA2  "
+                 "Almost all downloads are fakes";
+        v.tone = MbTone::Highlight2;
+        v.alpha = 0.95f;
+        return v;
+    }
     switch (state) {
         case ProwlarrClient::State::Idle:
         case ProwlarrClient::State::Searching:
             v.body = availability_searching_message();
             break;
         case ProwlarrClient::State::Failed:
-            v.body = "Sources unavailable: " + error;
+            v.body = "Couldn't check for downloads  \xE2\x80\xA2  "
+                     "You can still add it";
             v.tone = MbTone::Highlight2;
             v.alpha = 0.95f;
             break;
         case ProwlarrClient::State::Ready:
-            if (!summary || summary->total_releases == 0) {
-                v.body = "No sources found  \xE2\x80\xA2  "
-                         "Add anyway and Radarr will keep watching";
-                v.tone = MbTone::Highlight2;
+            v.tone = MbTone::Highlight2;
+            if (!summary || (summary->total_releases == 0 &&
+                             summary->unplayable_releases == 0)) {
+                v.body = "No downloads found  \xE2\x80\xA2  "
+                         "Add it and the box keeps looking";
+            } else if (summary->total_releases == 0) {
+                v.body = "None found that play here  \xE2\x80\xA2  "
+                         "Add it to keep looking";
+            } else if (summary->best_seeders == 0) {
+                v.body = std::to_string(summary->total_releases) +
+                         " found, but nobody is sharing " +
+                         (summary->total_releases == 1 ? "it" : "them") +
+                         " right now";
             } else {
                 char buf[160];
                 snprintf(buf, sizeof(buf),
@@ -543,29 +625,38 @@ inline const char* vpn_down_banner_text() {
            "won't transfer until the tunnel comes back";
 }
 
-// The in-library-no-file banner's three sub-states: importing (green,
-// imminent), pre-release (red — anything indexers surface now is a scam
-// upload), plain monitored (dim, informational).
+// The in-library-no-file banner: importing (green, imminent), pre-release
+// (red — anything indexers surface now is a scam upload, one already in the
+// queue included), a download under way (green), else still looking (dim).
+// 69 characters fit a 4:3 screen.
 struct BannerView {
     std::string text;
     MbTone tone = MbTone::Dim;
 };
 
-inline BannerView awaiting_file_banner(bool import_in_progress, bool prerelease) {
-    if (import_in_progress) {
+inline BannerView awaiting_file_banner(QueueStage stage, bool prerelease) {
+    if (stage == QueueStage::Importing) {
         return {"DOWNLOADED  \xE2\x80\xA2  Importing to library \xE2\x80\x94 "
                 "ready to play in a few seconds",
                 MbTone::Highlight1};
     }
     if (prerelease) {
-        return {"IN THEATERS  \xE2\x80\xA2  No digital release "
-                "exists yet \xE2\x80\x94 downloads found now are almost "
-                "always fakes; the real one lands automatically",
+        return {stage == QueueStage::Found
+                    ? "NOT OUT AT HOME YET  \xE2\x80\xA2  "
+                      "The download in the Queue is probably fake"
+                    : "NOT OUT AT HOME YET  \xE2\x80\xA2  "
+                      "Downloads now are almost always fakes",
                 MbTone::Highlight2};
     }
-    return {"MONITORED  \xE2\x80\xA2  Radarr re-checks indexers "
-            "every 30 minutes and will auto-download when "
-            "seeders appear",
+    if (stage == QueueStage::Found) {
+        return {"DOWNLOAD FOUND  \xE2\x80\xA2  See Queue for how it's going",
+                MbTone::Highlight1};
+    }
+    if (stage == QueueStage::Unknown) {
+        return {"CHECKING FOR A DOWNLOAD", MbTone::Dim};
+    }
+    return {"STILL LOOKING  \xE2\x80\xA2  "
+            "Checks for new uploads about every 30 minutes",
             MbTone::Dim};
 }
 

@@ -1,4 +1,5 @@
 #include "media_browser/prowlarr/prowlarr_client.h"
+#include "media_browser/release_playability.h"
 #include "media_browser/http/http_request.h"
 
 #include <curl/curl.h>
@@ -212,6 +213,8 @@ bool ProwlarrClient::publish_failure(uint64_t gen, std::string error) {
     std::lock_guard<std::mutex> lk(result_mtx_);
     if (abort_.load() || gen != current_gen_.load()) return false;
     result_.reset();
+    // The screen only says it couldn't check; the reason goes here.
+    spdlog::warn("[prowlarr] availability search failed: {}", error);
     set_error(std::move(error));
     state_.store(State::Failed);
     return true;
@@ -301,9 +304,15 @@ void ProwlarrClient::run_search(uint64_t gen, std::string title, int year) {
         return;
     }
 
+    // What a site for picking by hand offers says nothing about whether Add
+    // will find a download.
+    const std::set<int> manual_profiles = parse_manual_profiles(
+        http_get_result("/api/v1/appprofile", cfg_.timeout_secs).body);
     std::vector<IndexerInfo> enabled_indexers;
     for (auto& indexer : parse_indexer_list(indexer_body)) {
-        if (indexer.enabled) enabled_indexers.push_back(std::move(indexer));
+        if (indexer.enabled && manual_profiles.count(indexer.app_profile_id) == 0) {
+            enabled_indexers.push_back(std::move(indexer));
+        }
     }
     if (enabled_indexers.empty()) {
         publish_failure(gen, "No availability sources are enabled");
@@ -498,6 +507,11 @@ void ProwlarrClient::run_search(uint64_t gen, std::string title, int year) {
             continue;
         }
 
+        if (classify_playability(title) == Playability::Unplayable) {
+            summary.unplayable_releases++;
+            continue;
+        }
+
         // Prowlarr uses lowercase "seeders" and integer-typed values.
         // Some indexers omit the field entirely; default to 0.
         int seeders = 0;
@@ -516,9 +530,17 @@ void ProwlarrClient::run_search(uint64_t gen, std::string title, int year) {
         spdlog::info("[prowlarr] search '{}': filtered {} adult-titled "
                      "result(s) before tally", q.str(), filtered_adult);
     }
-    spdlog::info("[prowlarr] search '{}': {} releases, best={} seeders",
-                 q.str(), summary.total_releases, summary.best_seeders);
+    spdlog::info("[prowlarr] search '{}': {} releases, best={} seeders, "
+                 "{} more that won't play here",
+                 q.str(), summary.total_releases, summary.best_seeders,
+                 summary.unplayable_releases);
 
+    // Nothing usable, but a source never answered: as inconclusive as an
+    // empty result above.
+    if (summary.total_releases == 0 && unavailable_sources > 0) {
+        publish_failure(gen, "Some availability sources didn't respond");
+        return;
+    }
     publish_ready(gen, summary, std::move(stats));
 }
 
@@ -593,9 +615,31 @@ ProwlarrClient::parse_indexer_list(const std::string& json_body) {
         } else if (r.isMember("enabled")) {
             i.enabled = r.get("enabled", false).asBool();
         }
+        i.app_profile_id = r.get("appProfileId", 0).asInt();
         if (i.id > 0 && !i.name.empty()) out.push_back(std::move(i));
     }
     return out;
+}
+
+std::set<int> ProwlarrClient::parse_manual_profiles(const std::string& json_body) try {
+    std::set<int> out;
+    Json::Value root;
+    std::string err;
+    std::istringstream is(json_body);
+    if (json_body.empty() ||
+        !Json::parseFromStream(Json::CharReaderBuilder(), is, &root, &err) ||
+        !root.isArray()) {
+        return out;
+    }
+    for (const auto& p : root) {
+        if (p.isObject() && !p.get("enableAutomaticSearch", true).asBool()) {
+            out.insert(p.get("id", 0).asInt());
+        }
+    }
+    return out;
+} catch (const std::exception& e) {
+    spdlog::warn("[prowlarr] app profiles: unexpected shape: {}", e.what());
+    return {};
 }
 
 std::vector<ProwlarrClient::IndexerInfo>

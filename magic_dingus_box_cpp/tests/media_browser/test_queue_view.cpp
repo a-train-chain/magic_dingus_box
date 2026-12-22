@@ -343,17 +343,25 @@ TEST_CASE("queue view: awaiting section", "[queue_view]") {
     CHECK(count_searching(awaiting, s) == 2);
 
     auto sub = awaiting_sub_line(1);
-    CHECK(sub.text.rfind("Searching indexers now for 1 title ", 0) == 0);
+    CHECK(sub.text == "Searching now for 1 title" + kBullet +
+                          "downloads start by themselves when a good one turns up");
     CHECK(sub.tone == MbTone::Highlight1);
-    CHECK(awaiting_sub_line(3).text.rfind("Searching indexers now for 3 titles ", 0) == 0);
+    CHECK(awaiting_sub_line(3).text.rfind("Searching now for 3 titles ", 0) == 0);
     sub = awaiting_sub_line(0);
-    CHECK(sub.text.rfind("Radarr re-checks indexers", 0) == 0);
+    CHECK(sub.text == "Checks new uploads about every 30 minutes, "
+                      "searches again every 4 hours");
     CHECK(sub.tone == MbTone::Dim);
 
     CHECK(awaiting_row_label(awaiting[0], false) ==
-          "Heat (1995)" + kBullet + "Monitored, awaiting release");
+          "Heat (1995)" + kBullet + "Nothing found yet, still looking");
     CHECK(awaiting_row_label(awaiting[1], true) ==
-          "Untitled Project" + kBullet + "Searching indexers now\xE2\x80\xA6");
+          "Untitled Project" + kBullet + "Searching now\xE2\x80\xA6");
+    // The reason nothing good turns up, when there is one.
+    awaiting[0].status = "inCinemas";
+    CHECK(awaiting_row_label(awaiting[0], false) ==
+          "Heat (1995)" + kBullet + "Not out at home yet");
+    CHECK(awaiting_row_label(awaiting[0], true) ==
+          "Heat (1995)" + kBullet + "Searching now\xE2\x80\xA6");
 
     const auto hints = queue_footer_hints(true, false);
     REQUIRE(hints.size() == 6);

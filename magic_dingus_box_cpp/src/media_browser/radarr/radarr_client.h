@@ -112,7 +112,9 @@ public:
     // Fetch /api/v3/release?movieId=X — the list of releases Radarr would
     // consider for an interactive search of this movie. Each entry has
     // guid, indexerId, title, seeders, size, quality, customFormatScore, etc.
-    virtual std::vector<Json::Value> get_releases_for_movie(int radarr_movie_id);
+    // nullopt = no usable answer, which is not "none found". Up to 100 s.
+    virtual std::optional<std::vector<Json::Value>>
+    get_releases_for_movie(int radarr_movie_id);
 
     // Returns the distinct downloadId values (qBit info_hash) from
     // every "grabbed" event in this movie's Radarr history. Used by

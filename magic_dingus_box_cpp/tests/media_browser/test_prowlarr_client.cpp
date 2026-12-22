@@ -447,3 +447,115 @@ TEST_CASE("ProwlarrClient indexer list parser handles empty/malformed responses"
     REQUIRE(mb::ProwlarrClient::parse_indexer_list("{}").empty());  // not array
     REQUIRE(mb::ProwlarrClient::parse_indexer_list("[]").empty());  // empty array
 }
+
+TEST_CASE("ProwlarrClient counts only releases this box can play",
+          "[prowlarr][search]") {
+    // "340 seeders" on a 4K HDR upload read as good news for a film whose
+    // every upload the source picker then refused.
+    class MixedClient : public mb::ProwlarrClient {
+    public:
+        MixedClient() : ProwlarrClient(config()) {}
+        ~MixedClient() override { cancel(); }
+        static Config config() { Config c; c.api_key = "k"; return c; }
+    protected:
+        HttpGetResult http_get_result(const std::string& path, int) override {
+            if (path == "/api/v1/indexer") {
+                return {R"([{"id":1,"name":"Site","enable":true}])", {}};
+            }
+            return {R"([
+              {"title":"Film 2026 2160p HDR x265","seeders":340},
+              {"title":"Film 2026 1080p WEB-DL x264","seeders":12},
+              {"title":"Film 2026 1080p BluRay x265","seeders":5}])", {}};
+        }
+    } client;
+    client.search_async("Film", 2026);
+    REQUIRE(wait_for_terminal_state(client));
+    const auto r = client.peek_result();
+    REQUIRE(r.has_value());
+    CHECK(r->total_releases == 2);
+    CHECK(r->best_seeders == 12);
+    CHECK(r->total_seeders == 17);
+    CHECK(r->unplayable_releases == 1);
+}
+
+TEST_CASE("ProwlarrClient: nothing playable is inconclusive while a source is out",
+          "[prowlarr][search][partial]") {
+    // The answers held only 4K copies and one site never replied. "None found
+    // that play here" was a verdict on a site nobody had heard from.
+    class PartialClient : public mb::ProwlarrClient {
+    public:
+        PartialClient() : ProwlarrClient(config()) {}
+        ~PartialClient() override { cancel(); }
+        static Config config() { Config c; c.api_key = "k"; return c; }
+        bool slow_answers = false;
+    protected:
+        HttpGetResult http_get_result(const std::string& path, int) override {
+            if (path == "/api/v1/indexer") {
+                return {R"([{"id":1,"name":"A","enable":true},
+                            {"id":2,"name":"Slow","enable":true}])", {}};
+            }
+            if (path.find("&indexerIds=2") != std::string::npos) {
+                return slow_answers ? HttpGetResult{"[]", {}}
+                                    : HttpGetResult{{}, "timeout"};
+            }
+            return {R"([{"title":"Film 2026 2160p HDR","seeders":340}])", {}};
+        }
+    };
+    PartialClient out;
+    out.search_async("Film", 2026);
+    REQUIRE(wait_for_terminal_state(out));
+    CHECK(out.state() == mb::ProwlarrClient::State::Failed);
+
+    PartialClient all;
+    all.slow_answers = true;
+    all.search_async("Film", 2026);
+    REQUIRE(wait_for_terminal_state(all));
+    REQUIRE(all.state() == mb::ProwlarrClient::State::Ready);
+    CHECK(all.peek_result()->unplayable_releases == 1);
+}
+
+TEST_CASE("ProwlarrClient leaves out sites the box never picks from by itself",
+          "[prowlarr][search]") {
+    // TorrentDownload is for "Pick a source" only (owner decision 2026-12-22):
+    // its seeders before an Add promised a download that would never start.
+    class ProfileClient : public mb::ProwlarrClient {
+    public:
+        explicit ProfileClient(std::string profiles)
+            : ProwlarrClient(config()), profiles_(std::move(profiles)) {}
+        ~ProfileClient() override { cancel(); }
+        static Config config() { Config c; c.api_key = "k"; return c; }
+        std::atomic<int> manual_asked{0};
+    protected:
+        HttpGetResult http_get_result(const std::string& path, int) override {
+            if (path == "/api/v1/indexer") {
+                return {R"([{"id":1,"name":"Auto","enable":true,"appProfileId":1},
+                            {"id":6,"name":"By hand","enable":true,"appProfileId":2}])", {}};
+            }
+            if (path == "/api/v1/appprofile") return {profiles_, {}};
+            const bool manual = path.find("&indexerIds=6") != std::string::npos;
+            if (manual) ++manual_asked;
+            return {manual ? R"([{"title":"Film 2020 1080p x264","seeders":900}])"
+                           : R"([{"title":"Film 2020 720p x264","seeders":12}])", {}};
+        }
+    private:
+        std::string profiles_;
+    };
+    ProfileClient c(R"([{"id":1,"enableAutomaticSearch":true},
+                        {"id":2,"enableAutomaticSearch":false}])");
+    c.search_async("Film", 2020);
+    REQUIRE(wait_for_terminal_state(c));
+    REQUIRE(c.state() == mb::ProwlarrClient::State::Ready);
+    CHECK(c.peek_result()->best_seeders == 12);
+    CHECK(c.peek_result()->total_releases == 1);
+    CHECK(c.manual_asked == 0);
+
+    // No usable answer about the profiles: count every enabled site, as before.
+    for (const char* odd : {"", "nope", "{}", R"([1,{"id":"x"}])"}) {
+        INFO(odd);
+        ProfileClient all(odd);
+        all.search_async("Film", 2020);
+        REQUIRE(wait_for_terminal_state(all));
+        REQUIRE(all.state() == mb::ProwlarrClient::State::Ready);
+        CHECK(all.peek_result()->best_seeders == 900);
+    }
+}

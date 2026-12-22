@@ -296,6 +296,8 @@ private:
     // current one = Screen::Detail).
     Screen on_activate();
     Screen do_add_to_library();
+    // not_out_at_home for the film on screen, by today's date.
+    bool film_not_out_at_home() const;
     Screen do_search_again();
     Screen do_remove_stage1();
     Screen do_remove_confirm();
@@ -327,6 +329,7 @@ private:
     std::atomic<bool> add_done_{false};
     bool add_ok_ = false;
     bool add_owned_ = false;               // refused: Radarr already has it
+    std::string add_error_;                // why, when !add_ok_
     int add_tmdb_id_ = -1;                 // render-thread only
 
     // Async Search Again — same shape again. trigger_search is a 5 s-
@@ -384,13 +387,10 @@ private:
     // (RadarrClient::last_known_library) or on no read at all.
     bool library_answered_ = false;
 
-    // True while a download for THIS movie has finished in qBit and Radarr
-    // is copying/importing it into the library (tracked_download_state ==
-    // importing/importPending). Drives the "Downloaded — importing" banner
-    // variant on the InLibraryNoFile screen so the user sees the file is
-    // moments away, not stuck "monitored, awaiting release". Reset on every
-    // state exit (new movie, remove, has_file flip).
-    bool import_in_progress_ = false;
+    // How far THIS movie's download has got (queue_stage), for the
+    // InLibraryNoFile banner. Unknown until the first poll reads the queue;
+    // reset on every state exit (new movie, remove, has_file flip).
+    QueueStage queue_stage_ = QueueStage::Unknown;
 
     std::vector<Button> buttons_;
     int focus_ = 0;
@@ -453,7 +453,7 @@ private:
     // (lib_poll_worker_, below), NOT tmdb_workers_.
     struct LibraryPollResult {
         std::optional<Movie> movie;      // fresh record (has_file + path)
-        bool import_active = false;      // tracked_download_state importing
+        QueueStage queue = QueueStage::Unknown;  // Unknown: not answered
         bool ok = false;                 // Radarr reachable this poll
         // Whole-library reads only (run_library_lookup).
         std::optional<std::vector<Movie>> library;

@@ -18,14 +18,17 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
 
+#include <json/json.h>
+
 #include "media_browser/radarr/radarr_client.h"  // GrabOutcome
+#include "media_browser/release_playability.h"
 #include "media_browser/ui/worker_pool.h"
 #include <vector>
 
@@ -42,17 +45,7 @@ class ReleasePickerScreen : public MbScreen {
 public:
     // One row in the picker. Built from a Prowlarr ReleaseRecord (and
     // optionally enriched with Radarr's own scoring once we wire that in).
-    // How well a release will DISPLAY on this kiosk's hardware. Distinct
-    // from `score` (Radarr's quality preference) and `below_threshold`
-    // (Radarr would reject) — this is specifically "will the picture
-    // come out right on the Pi 4B + GL SDR renderer." See
-    // classify_playability() for the rules.
-    enum class Playability {
-        Ideal,       // x264 / H.264 8-bit SDR — hardware-decoded, perfect
-        Degraded,    // HEVC/x265 8-bit SDR — software-decoded, may stutter
-        Unplayable,  // HDR/DV/10-bit/AV1/4K/Remux/3D — wrong colors, green
-                     // screen, no decoder, or not a single playable file
-    };
+    using Playability = ::media_browser::Playability;
 
     struct ReleaseCandidate {
         std::string title;
@@ -69,6 +62,7 @@ public:
         int         score        = 0;     // Radarr custom-format score, if known
         bool        would_auto_pick = false;  // gold-border highlight
         bool        below_threshold = false;  // dim red — score < minFormatScore
+        bool        rejected = false;  // Radarr's own verdict: it won't take it
         // Display-compatibility verdict + a short human reason (e.g.
         // "HDR", "10-bit", "AV1 — no decoder"). Populated by
         // classify_playability() in set_candidates(). Unplayable rows
@@ -141,77 +135,69 @@ public:
     // Static helpers — defined inline so the unit-test binary (which
     // does NOT link release_picker_screen.cpp because that would pull
     // in Renderer + Toast symbols) can exercise them directly.
-    // Classify how a release will display on the Pi 4B + GL SDR renderer
-    // from its title. Pure string logic — no I/O — so the unit-test
-    // binary can exercise every rule without a Renderer. Returns the
-    // verdict; on a non-Ideal verdict, `reason_out` gets a short tag for
-    // the UI badge (e.g. "HDR", "10-bit", "4K").
-    //
-    // Ordering matters: we check the hard-block signals first (they win
-    // over codec), then the degraded (HEVC-8bit) case, else Ideal.
-    // Case-insensitive substring matching on a lowercased copy.
     static Playability classify_playability(const std::string& title,
                                             std::string* reason_out = nullptr) {
-        std::string t;
-        t.reserve(title.size());
-        for (char ch : title) {
-            t.push_back(static_cast<char>(
-                std::tolower(static_cast<unsigned char>(ch))));
-        }
-        auto has = [&t](const char* needle) {
-            return t.find(needle) != std::string::npos;
+        return ::media_browser::classify_playability(title, reason_out);
+    }
+
+    // One entry of Radarr's /api/v3/release. Throws on a wrong-typed field.
+    static ReleaseCandidate candidate_from_json(const Json::Value& r) {
+        ReleaseCandidate c;
+        c.title        = r.get("title", "").asString();
+        c.indexer      = r.get("indexer", "").asString();
+        c.indexer_id   = r.get("indexerId", 0).asInt();
+        c.guid         = r.get("guid", "").asString();
+        c.download_url = r.get("downloadUrl", "").asString();
+        c.seeders      = r.get("seeders", 0).asInt();
+        c.leechers     = r.get("leechers", 0).asInt();
+        c.size_bytes   = r.get("size", 0).asInt64();
+        c.score        = r.get("customFormatScore", 0).asInt();
+        c.rejected     = r.get("rejected", false).asBool();
+        // Cheap title-based parsing for the picker's column badges. Radarr's
+        // /api/v3/release response also carries a structured `quality` block
+        // we could plumb through, but the picker columns only need short
+        // string tags and the title regex covers ~95% of releases without
+        // wiring up a new parser.
+        auto match_first = [](const std::string& h,
+                              std::initializer_list<const char*> ns) {
+            for (auto* n : ns) {
+                if (h.find(n) != std::string::npos) return std::string(n);
+            }
+            return std::string{};
         };
-        auto set_reason = [reason_out](const char* r) {
-            if (reason_out) *reason_out = r;
-        };
+        c.codec      = match_first(c.title,
+            {"x264", "x265", "h264", "h265", "AV1", "HEVC"});
+        c.resolution = match_first(c.title,
+            {"720p", "1080p", "2160p", "4K"});
+        c.source     = match_first(c.title,
+            {"BluRay", "WEB-DL", "WEBRip", "HDTV", "BDRip"});
+        return c;
+    }
 
-        // --- Hard blocks: wrong colors / no decoder / not-a-file ---------
-        // HDR + Dolby Vision: the GL renderer is SDR-only, so HDR content
-        // renders washed-out / grey. DV adds a metadata layer nothing in
-        // our pipeline reads.
-        if (has("dolby vision") || has("dolby.vision")
-            || has("dovi") || has(".dv.") || has(" dv ")
-            || has("hdr10") || has("hdr")) {
-            set_reason("HDR/DV — washed-out colour"); return Playability::Unplayable;
+    // What the screen says when it has no rows to show. Idle = Radarr
+    // answered and there was nothing in it.
+    struct StatusText {
+        std::string message;
+        std::string hint;
+    };
+    static StatusText status_text(LoadState state) {
+        switch (state) {
+            case LoadState::Loading:
+                return {"Looking for downloads",
+                        "This asks every download site, so it can take a "
+                        "minute or more."};
+            case LoadState::Failed:
+                return {"Couldn't get the list of downloads",
+                        "The download sites took too long or didn't answer. "
+                        "Go back and try again."};
+            case LoadState::Idle:
+            case LoadState::Ready:
+                break;
         }
-        // 10-bit (incl. Hi10P): the rpivid HEVC path negotiates the SAND
-        // tiled format GStreamer can't consume → green/no picture. Even
-        // 10-bit H.264 (Hi10P) isn't hardware-decodable on the Pi.
-        if (has("10bit") || has("10 bit") || has("10-bit")
-            || has("hi10p") || has("main 10") || has("main10")) {
-            set_reason("10-bit — green screen"); return Playability::Unplayable;
-        }
-        // AV1: no decoder at all on the Pi 4B (hardware or practical
-        // software at 1080p).
-        if (has("av1")) {
-            set_reason("AV1 — no decoder"); return Playability::Unplayable;
-        }
-        // 4K / 2160p: downscaling overwhelms the Pi and these are almost
-        // always HDR anyway.
-        if (has("2160p") || has("4k") || has("uhd")) {
-            set_reason("4K — too heavy"); return Playability::Unplayable;
-        }
-        // Disc images / remuxes: not a single directly-playable file.
-        if (has("remux") || has("bdmv") || has("video_ts")
-            || has("m2ts") || has(".iso") || has(" iso ")
-            || has("bdremux")) {
-            set_reason("Disc image — not a file"); return Playability::Unplayable;
-        }
-        // 3D side-by-side / over-under: renders doubled on a 2D screen.
-        if (has("hsbs") || has("h-sbs") || has(" sbs ") || has(".sbs.")
-            || has(" hou ") || has(".hou.") || has("half-sbs")
-            || has(" 3d ") || has(".3d.")) {
-            set_reason("3D — doubled image"); return Playability::Unplayable;
-        }
-
-        // --- Degraded: HEVC/x265 8-bit — software-decoded, may stutter ---
-        if (has("x265") || has("h265") || has("h.265") || has("hevc")) {
-            set_reason("HEVC — may stutter"); return Playability::Degraded;
-        }
-
-        // --- Ideal: everything else (x264 / H.264 8-bit SDR) ------------
-        set_reason("");
-        return Playability::Ideal;
+        // Owned films can be picked for too, and nothing searches again for
+        // those, so this promises nothing.
+        return {"No downloads found",
+                "Nothing turned up this time. Try again later."};
     }
 
     static void sort_candidates(std::vector<ReleaseCandidate>& rows) {
@@ -247,8 +233,10 @@ public:
             // release the kiosk can actually display. An Unplayable row
             // (HDR/4K/AV1/etc.) is never a valid auto-pick even if its
             // raw score is highest — skip it here so the highlight goes
-            // to the best PLAYABLE above-threshold row instead.
+            // to the best PLAYABLE above-threshold row instead. Nor one Radarr
+            // rejected (too few seeders, wrong film, ...): it never picks those.
             if (rows[i].playability == Playability::Unplayable) continue;
+            if (rows[i].rejected) continue;
             if (!rows[i].below_threshold && rows[i].score > best_score) {
                 best_score = rows[i].score;
                 best_idx   = static_cast<int>(i);

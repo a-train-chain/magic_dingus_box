@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,11 +17,15 @@ namespace media_browser {
 // display on a 1280x720 UI and isn't actionable here (the user can't
 // pick a specific release; Radarr does that automatically once the
 // movie is added to the library).
+//
+// Only releases this box can play count (release_playability.h): the source
+// picker refuses the rest, and "340 seeders" on a 4K upload is no good news.
 struct ReleaseSummary {
     int total_releases = 0;   // Number of distinct releases returned.
     int best_seeders = 0;     // Highest seeder count among results.
     int total_seeders = 0;    // Sum across all results — rough "depth"
                               // signal complementing best_seeders.
+    int unplayable_releases = 0;  // Found, but left out of the three above.
 };
 
 // Minimal Prowlarr client focused on the kiosk's one need: pre-add
@@ -109,6 +114,7 @@ public:
         int         id = 0;
         std::string name;
         bool        enabled = false;
+        int         app_profile_id = 0;
     };
 
     // Static parsers (separated for unit testing — don't need a live HTTP client).
@@ -116,6 +122,9 @@ public:
     static std::vector<IndexerStats>  aggregate_indexer_stats(
         const std::vector<ReleaseRecord>& records, int seed_threshold);
     static std::vector<IndexerInfo>   parse_indexer_list(const std::string& json_body);
+    // App profiles whose sites Radarr/Sonarr only list in "Pick a source" and
+    // never pick from by themselves. Empty when the answer is unusable.
+    static std::set<int> parse_manual_profiles(const std::string& json_body);
 
     // Live accessors (populated after search_async completes).
     std::vector<IndexerStats>  get_last_indexer_stats() const;

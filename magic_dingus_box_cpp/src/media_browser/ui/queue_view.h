@@ -573,27 +573,28 @@ inline int count_searching(const std::vector<Movie>& awaiting, const ActiveSearc
 // doesn't read as "nothing happening for 30 minutes".
 inline QueueLineView awaiting_sub_line(int searching_now) {
     if (searching_now > 0) {
-        return {"Searching indexers now for " + std::to_string(searching_now) +
+        return {"Searching now for " + std::to_string(searching_now) +
                     (searching_now == 1 ? " title" : " titles") +
-                    " \xE2\x80\xA2  auto-downloads the moment a good "
-                    "seeded release appears",
+                    "  \xE2\x80\xA2  downloads start by themselves when a "
+                    "good one turns up",
                 MbTone::Highlight1, 0.9f};
     }
-    return {"Radarr re-checks indexers every ~30 minutes and "
-            "auto-downloads when a good seeded release appears "
-            "\xE2\x80\x94 no action needed.",
+    // Radarr's RSS sync, and magic-dingus-missing-search.timer.
+    return {"Checks new uploads about every 30 minutes, "
+            "searches again every 4 hours",
             MbTone::Dim, 0.9f};
 }
 
-// "Title (Year)  •  Searching indexers now…" / "…  •  Monitored, awaiting
-// release".
+// "Title (Year)  •  Searching now…", or why there is nothing yet.
 inline std::string awaiting_row_label(const Movie& m, bool searching) {
     std::ostringstream label;
     label << m.title;
     if (m.year > 0) label << " (" << m.year << ")";
     label << "  \xE2\x80\xA2  "
-          << (searching ? "Searching indexers now\xE2\x80\xA6"
-                        : "Monitored, awaiting release");
+          << (searching ? "Searching now\xE2\x80\xA6"
+              : likely_prerelease_fakes_only(m)
+                  ? "Not out at home yet"
+                  : "Nothing found yet, still looking");
     return label.str();
 }
 
