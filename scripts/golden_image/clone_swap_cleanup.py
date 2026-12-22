@@ -7,9 +7,9 @@ inactive throughout clone preparation/capture; this tool never turns it off.
 One file only LOOKS inactive. Raspberry Pi OS Trixie (rpi-swap) keeps /var/swap
 as zram's writeback file, through a loop device: /proc/swaps lists /dev/zram0
 alone while live memory sits in the file, and zeroing it there corrupts running
-programs. That swap is stopped first, which reads those pages back into RAM;
-restore_after_cloning.sh starts it again. Any other user of a swap file is
-refused.
+programs. That swap is stopped first, which reads those pages back into RAM,
+and masked until restore_after_cloning.sh starts it again (or a reboot, which
+forgets the mask). Any other user of a swap file is refused.
 
 The source retains a valid swap file of the same size and UUID. Contents of
 inactive swap are disposable, so no secret-bearing backup is made.
@@ -44,6 +44,8 @@ RPI_SWAP_UNITS = (
     ('dev-zram0.swap',),
     ('rpi-setup-loop@var-swap.service',),
 )
+# Any login or service start pulls swap.target, and with it the swap, back in.
+RPI_SWAP_BLOCKED = ('dev-zram0.swap', 'rpi-zram-writeback.timer')
 
 
 def attached_loops(root, path, sys_block):
@@ -63,6 +65,8 @@ def release(root, path, swaps, sys_block):
     for units in RPI_SWAP_UNITS:
         subprocess.run(['systemctl', 'stop', *units], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(['systemctl', 'mask', '--runtime', *RPI_SWAP_BLOCKED], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     zram_on = any(line.startswith('/dev/zram0 ') for line in swaps.read_text().splitlines())
     if zram_on or attached_loops(root, path, sys_block):
         raise RuntimeError('swap file is still in use; nothing was written to it')

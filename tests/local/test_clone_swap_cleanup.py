@@ -29,6 +29,7 @@ class SwapCleanupTests(unittest.TestCase):
         self.swaps.write_text('Filename\tType\tSize\tUsed\tPriority\n')
         self.formats = []
         self.stopped = []
+        self.masked = []
         self.release_works = True
         self.sys_block = self.root / 'sys-block'
         self.sys_block.mkdir()
@@ -61,6 +62,9 @@ class SwapCleanupTests(unittest.TestCase):
     def format_swap(self, args, **kwargs):
         if args[:2] == ['systemctl', 'stop']:
             return self.stop_units(args)
+        if args[0] == 'systemctl':
+            self.masked.append((args[1:], bool(self.stopped)))
+            return subprocess.CompletedProcess(args, 0)
         target = Path(args[-1])
         self.assertEqual(set(target.read_bytes()), {0})
         self.formats.append(args)
@@ -184,6 +188,9 @@ class SwapCleanupTests(unittest.TestCase):
         self.run_cleanup()
         self.assertEqual(self.stopped, ['rpi-zram-writeback.timer', 'rpi-zram-writeback.service',
                                         'dev-zram0.swap', 'rpi-setup-loop@var-swap.service'])
+        # Any login or service start pulls swap.target, which turned it back on
+        # 18 minutes into the first rehearsal. Runtime: a reboot forgets it.
+        self.assertEqual(self.masked, [(['mask', '--runtime', 'dev-zram0.swap', 'rpi-zram-writeback.timer'], True)])
         self.assertEqual(set(target.read_bytes()), {0})
         self.assertEqual(len(self.formats), 1)
 
@@ -192,7 +199,7 @@ class SwapCleanupTests(unittest.TestCase):
         self.attach_as_zram_backing()
         before = target.read_bytes()
         self.run_cleanup(check_only=True)
-        self.assertEqual(self.stopped, [])
+        self.assertEqual((self.stopped, self.masked), ([], []))
         self.assertEqual(target.read_bytes(), before)
 
     def test_backing_file_that_will_not_let_go_is_never_written(self):
