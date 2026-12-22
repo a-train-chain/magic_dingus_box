@@ -113,6 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A paused movie no longer stops your downloads all night.** After ten
   minutes on pause, downloads and the movie services start again; they stop
   as soon as you press play.
+- **Movies says what is really happening with a download.** A film that
+  isn't out at home yet now says so before you add it, instead of showing
+  the seeders of fake copies in green. Copies this box can't play are no
+  longer counted. Adding a film says "looking for a download" rather than
+  "downloading", and the Queue says when nothing has been found yet.
+- **"Pick a source" waits for slow download sites.** One slow site made it
+  give up and say "No releases found"; it now waits up to 100 seconds, and
+  says so when there was no answer. "Radarr's pick" no longer marks a copy
+  Radarr has already turned down.
 - **Crop settings survive going back to an older version and updating
   again.** Updating from v1.11.0 or earlier — which a box does after a
   rollback — erased every video's Crop setting, because those versions'

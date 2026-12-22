@@ -320,3 +320,34 @@ TEST_CASE("TmdbClient::parse_list parses the recommendations fixture", "[tmdb][l
     REQUIRE(list.hits.size() == 3);   // 4 entries in fixture, 1 adult dropped
     CHECK(list.hits[0].tmdb_id == 27205);
 }
+
+TEST_CASE("TmdbClient: a movie's first home release", "[tmdb]") {
+    const std::string url =
+        media_browser::TmdbClient::build_movie_detail_url("K", 603);
+    CHECK(url.find("/movie/603?api_key=K") != std::string::npos);
+    CHECK(url.find("append_to_response=credits,release_dates") != std::string::npos);
+
+    // Types: 1 premiere, 2-3 cinemas, 4 digital, 5 disc, 6 TV. Earliest
+    // anywhere: uploads come from whichever country is first.
+    const auto parse = [](const std::string& dates) {
+        return media_browser::TmdbClient::parse_movie_detail(
+            R"({"id":1,"title":"T","release_date":"2026-10-01")" + dates + "}");
+    };
+    auto d = parse(R"(,"release_dates":{"results":[
+        {"iso_3166_1":"US","release_dates":[
+            {"type":3,"release_date":"2026-10-01T00:00:00.000Z"},
+            {"type":5,"release_date":"2027-01-20T00:00:00.000Z"}]},
+        {"iso_3166_1":"FR","release_dates":[
+            {"type":4,"release_date":"2026-12-19T00:00:00.000Z"}]}]})");
+    REQUIRE(d.has_value());
+    CHECK(d->home_release_date == "2026-12-19");
+    // None listed, no block at all, or odd shapes: simply unknown.
+    for (const char* none : {"",
+             R"(,"release_dates":{"results":[{"release_dates":[{"type":3,"release_date":"2026-10-01T00:00:00.000Z"}]}]})",
+             R"(,"release_dates":[])", R"(,"release_dates":{"results":[1,{"release_dates":[2,{"type":4}]}]})"}) {
+        INFO(none);
+        d = parse(none);
+        REQUIRE(d.has_value());
+        CHECK(d->home_release_date.empty());
+    }
+}

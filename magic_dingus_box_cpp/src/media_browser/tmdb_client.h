@@ -72,6 +72,9 @@ struct TmdbMovieDetail {
     double rating = 0.0;
     int vote_count = 0;             // Number of TMDB user ratings.
     std::string release_date;       // ISO yyyy-mm-dd (full date, not just year).
+    // First digital, disc or TV release in any country, same format. Empty
+    // when TMDB lists none, which does not mean there isn't one.
+    std::string home_release_date;
     std::string original_language;  // ISO 639-1 2-letter code (en, fr, ja, ...).
     std::vector<std::string> genres;     // Display names, in TMDB order.
     std::vector<std::string> cast_top;   // Up to 6 actor names from credits.cast.
@@ -277,6 +280,7 @@ public:
                                              int page);
 
     static std::string build_tv_detail_url(const std::string& api_key, int tmdb_id);
+    static std::string build_movie_detail_url(const std::string& api_key, int tmdb_id);
     static std::string build_tv_genres_url(const std::string& api_key);
 
     // Testing / diagnostics. Copy under the error mutex — screens read

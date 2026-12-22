@@ -228,6 +228,8 @@ Movies are stored on a USB drive so they never crowd the games.
 | "Movies (needs Modern TV display)" | Movies only runs in the Modern TV display mode — switch it in Settings → Display (the CRT Native screen is too small for the movie menus) |
 | "Movies (configure VPN)" | The VPN step (section 7) hasn't been done yet |
 | "Movies (drive not connected)" | Plug the movie drive back in |
+| "Not out at home yet" | The film is still only in cinemas, or not released at all. What the download sites offer now is almost always fake, so wait before adding it |
+| "Nothing found yet, still looking" | No good copy has turned up. The box checks new uploads about every 30 minutes and searches again every 4 hours; the download starts by itself |
 | "Media Browser unavailable — VPN tunnel down" | The VPN dropped; the box reconnects on its own, usually within a couple of minutes |
 
 ## 11. If something's stuck

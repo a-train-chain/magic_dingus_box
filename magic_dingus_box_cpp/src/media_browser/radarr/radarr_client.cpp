@@ -420,34 +420,32 @@ GrabOutcome RadarrClient::grab_release(const Json::Value& release) {
     return GrabOutcome::Unknown;
 }
 
-std::vector<Json::Value>
+std::optional<std::vector<Json::Value>>
 RadarrClient::get_releases_for_movie(int radarr_movie_id) try {
-    // Interactive search — Radarr hits every Prowlarr-synced indexer
-    // synchronously and merges results. Empirically takes 10-30s on a
-    // 5-indexer pool; the standard 5s http_get timeout truncates the
-    // call and returns empty (manifesting as "No releases found" in the
-    // picker UI).
+    // Interactive search: Radarr asks every Prowlarr-synced indexer and
+    // answers only once the slowest one has. Usually 10-30 s, but one site
+    // behind a Cloudflare check took 72 s on hardware (2026-12), and at the
+    // old 45 s that came out as "No releases found".
     std::string resp = http_get_long(
         "/api/v3/release?movieId=" + std::to_string(radarr_movie_id),
-        /*timeout_secs=*/45);
-    std::vector<Json::Value> out;
-    if (resp.empty()) return out;
+        /*timeout_secs=*/100);
+    if (resp.empty()) return std::nullopt;
     Json::CharReaderBuilder b;
     Json::Value root;
     std::string err;
     std::istringstream is(resp);
-    if (!Json::parseFromStream(b, is, &root, &err)) return out;
-    if (!root.isArray()) return out;
+    if (!Json::parseFromStream(b, is, &root, &err) || !root.isArray()) {
+        spdlog::warn("[radarr] get_releases_for_movie: the answer is not a list");
+        return std::nullopt;
+    }
+    std::vector<Json::Value> out;
     for (const auto& r : root) {
         if (r.isObject()) out.push_back(r);  // callers .get() on each
     }
     return out;
 } catch (const std::exception& e) {
-    // Unexpected JSON shape/type (Json::LogicError): report failure — the
-    // empty/nullopt/false this returns is each method's normal failure
-    // value — instead of letting it escape into a worker and terminate.
     spdlog::error("[radarr] get_releases_for_movie: unexpected response shape: {}", e.what());
-    return {};
+    return std::nullopt;
 }
 
 std::vector<std::string>

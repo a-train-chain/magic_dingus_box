@@ -170,8 +170,9 @@ TEST_CASE("Radarr client methods survive odd shapes", "[json][radarr]") {
     // Non-object releases are dropped (callers .get() on each).
     ShapeRadarr rel(R"([1,"x",{"title":"R1"}])");
     auto rs = rel.get_releases_for_movie(1);
-    REQUIRE(rs.size() == 1);
-    CHECK(rs[0]["title"].asString() == "R1");
+    REQUIRE(rs.has_value());
+    REQUIRE(rs->size() == 1);
+    CHECK((*rs)[0]["title"].asString() == "R1");
     // A wrong-typed field fails the CHECKED read (nullopt), never "empty".
     ShapeRadarr typed(R"({"records":[{"id":"abc"}]})");
     CHECK_FALSE(typed.get_queue_checked().has_value());

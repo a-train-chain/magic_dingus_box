@@ -189,3 +189,56 @@ TEST_CASE("auto-pick never lands on an unplayable row",
     REQUIRE(rows[picked].playability != Playability::Unplayable);
     REQUIRE(rows[picked].score == 40);
 }
+
+TEST_CASE("the pick label skips a release Radarr itself rejected",
+          "[picker][flags]") {
+    // Radarr sends its verdict with each release. A dead 1-seeder upload could
+    // carry the top score, and the label then named the one Radarr never takes.
+    using Picker = mbu::ReleasePickerScreen;
+    Json::Value j(Json::objectValue);
+    j["title"] = "Film 2020 1080p BluRay x264-A";
+    j["indexer"] = "Site";
+    j["indexerId"] = 7;
+    j["guid"] = "g1";
+    j["seeders"] = 1;
+    j["size"] = Json::Int64(2147483648LL);
+    j["customFormatScore"] = 80;
+    j["rejected"] = true;
+    const auto rejected = Picker::candidate_from_json(j);
+    CHECK(rejected.rejected);
+    CHECK(rejected.indexer_id == 7);
+    CHECK(rejected.size_bytes == 2147483648LL);
+    CHECK(rejected.codec == "x264");
+    CHECK(rejected.resolution == "1080p");
+    CHECK(rejected.source == "BluRay");
+    j["rejected"] = false;
+    j["customFormatScore"] = 50;
+    const auto taken = Picker::candidate_from_json(j);
+    j.removeMember("rejected");
+    CHECK_FALSE(Picker::candidate_from_json(j).rejected);
+
+    std::vector<Picker::ReleaseCandidate> rows{rejected, taken};
+    Picker::flag_auto_pick_and_threshold(rows, -200);
+    CHECK_FALSE(rows[0].would_auto_pick);
+    CHECK(rows[1].would_auto_pick);
+    rows.pop_back();
+    Picker::flag_auto_pick_and_threshold(rows, -200);
+    CHECK_FALSE(rows[0].would_auto_pick);
+}
+
+TEST_CASE("the source picker says what happened", "[picker][messages]") {
+    using Picker = mbu::ReleasePickerScreen;
+    using LS = Picker::LoadState;
+    auto t = Picker::status_text(LS::Loading);
+    CHECK(t.message == "Looking for downloads");
+    CHECK(t.hint == "This asks every download site, so it can take a minute or more.");
+    t = Picker::status_text(LS::Failed);
+    CHECK(t.message == "Couldn't get the list of downloads");
+    CHECK(t.hint ==
+          "The download sites took too long or didn't answer. Go back and try again.");
+    t = Picker::status_text(LS::Idle);  // an answer with nothing in it
+    CHECK(t.message == "No downloads found");
+    // Also offered for a film already on the drive, which nothing searches for
+    // again, so no promise that something does.
+    CHECK(t.hint == "Nothing turned up this time. Try again later.");
+}
