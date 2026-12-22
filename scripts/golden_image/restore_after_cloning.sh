@@ -261,6 +261,23 @@ if systemctl is-enabled magic-first-boot.service &>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
+# Step 2b: Swap
+# ---------------------------------------------------------------------------
+# clone_swap_cleanup.py stopped the zram swap so it could clear /var/swap, its
+# writeback file. Back on BEFORE the containers: a 2 GB box needs it to hold
+# them. Boxes without rpi-swap have neither unit.
+for _u in dev-zram0.swap rpi-zram-writeback.timer; do
+    [[ "$(systemctl show -p LoadState --value "$_u" 2>/dev/null)" == loaded ]] || continue
+    systemctl is-active --quiet "$_u" && continue
+    if systemctl start "$_u" 2>/dev/null; then
+        log "[2/4] ${_u} started again"
+    else
+        log "[2/4] WARN: ${_u} failed to start (a reboot brings it back)"
+    fi
+done
+unset _u
+
+# ---------------------------------------------------------------------------
 # Step 3: Restart services
 # ---------------------------------------------------------------------------
 log "[3/4] Starting services back up..."
@@ -333,6 +350,7 @@ for _u in gluetun-cascade-restart.service \
           qbit-port-sync.timer \
           magic-dingus-auto-blocklist.timer \
           magic-dingus-missing-search.timer \
+          magic-dingus-episode-priority.timer \
           magic-dingus-smoke-test.timer; do
     if systemctl is-enabled "$_u" &>/dev/null; then
         systemctl start "$_u" 2>/dev/null || \

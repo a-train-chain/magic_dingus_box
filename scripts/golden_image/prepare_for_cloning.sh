@@ -391,6 +391,7 @@ CLONE_QUIESCE_UNITS=(
     qbit-port-sync.timer
     magic-dingus-auto-blocklist.timer
     magic-dingus-missing-search.timer
+    magic-dingus-episode-priority.timer
     magic-dingus-smoke-test.timer
 )
 for _u in "${CLONE_QUIESCE_UNITS[@]}"; do
@@ -900,10 +901,13 @@ SECRET_PATHS+=(
 # never inherited it, and first_boot.sh does not remove it either — so it ships
 # in the image AND then persists on the customer's unit indefinitely.
 #
+# The rotated files are magic_dingus_box.1.log, .2.log: spdlog puts the number
+# before the extension, so `magic_dingus_box.log*` matched only the live one.
+#
 # Stashed rather than deleted: it is the first thing worth reading when the
 # source box misbehaves, and 20 MB is nothing on the movie drive.
 SECRET_PATHS+=(
-    "/opt/magic_dingus_box/config/magic_dingus_box.log*"
+    "/opt/magic_dingus_box/config/magic_dingus_box*.log*"
     "/home/magic/retroarch_launcher.log*"
 )
 
@@ -1503,6 +1507,7 @@ leak_checks=(
     '/var/lib/magic-dingus/vpn_recovery|*'
     '/opt/magic_dingus_box/config|vpn_recovery.json*'
     '/var/backups|mdb-vpn-*'
+    '/opt/magic_dingus_box/config|magic_dingus_box*.log*'
     '/var/log|cloud-init.log*'
     '/var/log|cloud-init-output.log*'
     # Outcome assertions for stash classes that have silently matched nothing
@@ -1648,6 +1653,8 @@ fi
 # Allocated legacy swap (notably /var/swap left behind by dphys-swapfile)
 # is invisible to free-space zeroing. Clear it in place and recreate its swap
 # header so the source keeps a usable file, with no stale process memory.
+# On Trixie the same path is LIVE: zram writes idle memory to it. The helper
+# stops that swap first; restore_after_cloning.sh Step 2b starts it again.
 # Rechecks active swap and path safety immediately before writing.
 python3 "$CLONE_SWAP_HELPER"
 

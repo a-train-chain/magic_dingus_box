@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,26 @@ class SwapCleanupTests(unittest.TestCase):
         self.swaps = self.root / 'swaps'
         self.swaps.write_text('Filename\tType\tSize\tUsed\tPriority\n')
         self.formats = []
+        self.stopped = []
+        self.release_works = True
+        self.sys_block = self.root / 'sys-block'
+        self.sys_block.mkdir()
+
+    def attach_as_zram_backing(self, path='/var/swap', zram='zram0', loop='loop0', backs='/dev/loop0'):
+        """What Trixie's rpi-swap sets up: file -> loop device -> zram writeback."""
+        (self.sys_block / loop / 'loop').mkdir(parents=True)
+        (self.sys_block / loop / 'loop/backing_file').write_text(path + '\n')
+        (self.sys_block / zram).mkdir()
+        (self.sys_block / zram / 'backing_dev').write_text(backs + '\n')
+        self.swaps.write_text('Filename Type Size Used Priority\n/dev/' + zram + ' partition 2048 10 100\n')
+
+    def stop_units(self, args):
+        self.stopped.extend(args[2:])
+        if self.release_works and 'dev-zram0.swap' in args:
+            self.swaps.write_text('Filename Type Size Used Priority\n')
+        if self.release_works and 'rpi-setup-loop@var-swap.service' in args:
+            shutil.rmtree(self.sys_block / 'loop0/loop')
+        return subprocess.CompletedProcess(args, 0)
 
     def swapfile(self, path='/var/swap'):
         target = self.root / path.lstrip('/')
@@ -38,6 +59,8 @@ class SwapCleanupTests(unittest.TestCase):
         return target
 
     def format_swap(self, args, **kwargs):
+        if args[:2] == ['systemctl', 'stop']:
+            return self.stop_units(args)
         target = Path(args[-1])
         self.assertEqual(set(target.read_bytes()), {0})
         self.formats.append(args)
@@ -46,7 +69,7 @@ class SwapCleanupTests(unittest.TestCase):
     def run_cleanup(self, check_only=False):
         with patch.object(self.mod.subprocess, 'run', side_effect=self.format_swap), \
              patch.object(self.mod.shutil, 'which', return_value='/usr/sbin/mkswap'):
-            self.mod.clean_swap(self.root, self.swaps, check_only=check_only)
+            self.mod.clean_swap(self.root, self.swaps, self.sys_block, check_only=check_only)
 
     def test_inactive_legacy_swap_is_zeroed_and_reformatted_with_same_uuid(self):
         target = self.swapfile()
@@ -145,6 +168,62 @@ class SwapCleanupTests(unittest.TestCase):
             self.swaps.write_text(content)
             with self.assertRaises(RuntimeError):
                 self.run_cleanup()
+
+    # The owner's Pi 5, 2026-12-22: /proc/swaps showed only /dev/zram0, while
+    # 12737 pages of live memory sat in /var/swap, zram's writeback file.
+    # Zeroing it under the kernel corrupts whatever those pages belong to.
+    def test_live_zram_backing_file_is_released_before_it_is_zeroed(self):
+        target = self.swapfile()
+        self.attach_as_zram_backing()
+        before = target.read_bytes()
+        real_stop = self.stop_units
+        def stop(args):
+            self.assertEqual(target.read_bytes(), before, 'written while still in use')
+            return real_stop(args)
+        self.stop_units = stop
+        self.run_cleanup()
+        self.assertEqual(self.stopped, ['rpi-zram-writeback.timer', 'rpi-zram-writeback.service',
+                                        'dev-zram0.swap', 'rpi-setup-loop@var-swap.service'])
+        self.assertEqual(set(target.read_bytes()), {0})
+        self.assertEqual(len(self.formats), 1)
+
+    def test_check_accepts_the_live_backing_file_and_releases_nothing(self):
+        target = self.swapfile()
+        self.attach_as_zram_backing()
+        before = target.read_bytes()
+        self.run_cleanup(check_only=True)
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_backing_file_that_will_not_let_go_is_never_written(self):
+        target = self.swapfile()
+        self.attach_as_zram_backing()
+        self.release_works = False
+        before = target.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'still in use'):
+            self.run_cleanup()
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_unknown_loop_user_refused_at_the_preflight(self):
+        cases = [dict(path='/swapfile'), dict(backs='none'), dict(zram='zram1')]
+        for case in cases:
+            with self.subTest(case=case):
+                target = self.swapfile(case.get('path', '/var/swap'))
+                self.attach_as_zram_backing(**case)
+                before = target.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, 'loop device'):
+                    self.run_cleanup(check_only=True)
+                self.assertEqual((self.stopped, target.read_bytes()), ([], before))
+                shutil.rmtree(self.sys_block)
+                self.sys_block.mkdir()
+                target.unlink()
+
+    def test_loop_device_on_another_file_is_ignored(self):
+        target = self.swapfile()
+        self.attach_as_zram_backing(path='/srv/other.img', backs='none')
+        self.run_cleanup()
+        self.assertEqual(self.stopped, [])
+        self.assertEqual(set(target.read_bytes()), {0})
 
     def test_no_swap_is_noop(self):
         self.run_cleanup()
