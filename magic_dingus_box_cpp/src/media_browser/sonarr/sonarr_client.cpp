@@ -1,5 +1,6 @@
 #include "media_browser/sonarr/sonarr_client.h"
 #include "media_browser/sonarr/sonarr_parsers.h"
+#include "media_browser/saved_lists.h"
 #include "media_browser/radarr/radarr_client.h"   // normalize_prefix (one implementation)
 #include "media_browser/radarr/radarr_parsers.h"  // parse_system_status
 #include "media_browser/http/http_request.h"
@@ -252,13 +253,30 @@ std::vector<SeriesSearchHit> SonarrClient::lookup(const std::string& query) try 
 std::optional<std::vector<Series>> SonarrClient::get_library_checked() try {
     auto resp = http_get("/api/v3/series");
     if (resp.empty()) return std::nullopt;
-    return SonarrParsers::parse_series_list(resp);
+    auto library = SonarrParsers::parse_series_list(resp);
+    if (library.empty() && !is_empty_json_array(resp)) {
+        // A 200 with an error page or object in it. Not an empty library.
+        spdlog::warn("[sonarr] get_library_checked: the answer is not a list");
+        return std::nullopt;
+    }
+    last_known_.set(library);
+    if (saved_lists_ != nullptr) saved_lists_->save(SavedLists::kShows, std::move(resp));
+    return library;
 } catch (const std::exception& e) {
     // Unexpected JSON shape/type (Json::LogicError): report failure — the
     // empty/nullopt/false this returns is each method's normal failure
     // value — instead of letting it escape into a worker and terminate.
     spdlog::error("[sonarr] get_library_checked: unexpected response shape: {}", e.what());
     return {};
+}
+
+void SonarrClient::set_saved_lists(SavedLists* saved) try {
+    saved_lists_ = saved;
+    if (saved == nullptr) return;
+    const std::string body = saved->get(SavedLists::kShows);
+    if (!body.empty()) last_known_.set(SonarrParsers::parse_series_list(body));
+} catch (const std::exception& e) {
+    spdlog::error("[sonarr] saved library: unexpected shape: {}", e.what());
 }
 
 std::vector<Series> SonarrClient::get_library() {
@@ -665,7 +683,17 @@ bool SonarrClient::remove_series(int sonarr_id, bool delete_files) {
     // record still in Sonarr, and the torrents already purged by step 2. The
     // status code belongs to this call alone.
     const long code = http_delete(path);
-    return code > 0 && code < 400;
+    const bool removed = code > 0 && code < 400;
+    if (removed) {
+        last_known_.edit([&](std::vector<Series>& all) {
+            all.erase(std::remove_if(all.begin(), all.end(),
+                                     [&](const Series& x) { return x.sonarr_id == sonarr_id; }),
+                      all.end());
+            return true;
+        });
+        if (saved_lists_ != nullptr) saved_lists_->drop_entry(SavedLists::kShows, sonarr_id);
+    }
+    return removed;
 }
 
 std::optional<std::vector<EpisodeInfo>>

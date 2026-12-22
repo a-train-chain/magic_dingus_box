@@ -151,6 +151,8 @@ private:
     // no Loading state; swap happens in apply_pending only when the result
     // is ok and non-empty.
     void revalidate_active_chart();
+    bool show_saved_chart(Category cat);   // true = the grid holds it now
+    void retry_failed_loads();             // each update(): chart and library
     // True when the committed filter state for the active chart tab routes
     // it through /discover (extracted from reload_for_category).
     bool active_chart_filters_active() const;
@@ -171,7 +173,7 @@ private:
                                    bool is_revalidate = false);
     // Spawn a fresh worker for the given category + page under the
     // current generation. Sets fetching_more_ before returning.
-    void spawn_page_worker(Category cat, int page);
+    void spawn_page_worker(Category cat, int page, bool is_revalidate = false);
     // After apply_pending() drains a result, decide whether to spawn
     // the next page worker. Called from update() each frame; cheap
     // when no fetch is needed (a few atomic loads + arithmetic).
@@ -216,7 +218,6 @@ private:
     // Snapshot of radarr_.is_reachable() at refresh time. DIAGNOSTIC ONLY
     // since Phase 2c-1 — render() branches on lib_fetch_ok_[mode()] instead,
     // because a Radarr outage must not blank the TMDB-sourced TV grids.
-    bool services_ok_ = true;
 
     int selected_tmdb_id_ = 0;
     // Set when handle_input() wants the dispatcher to transition to Search
@@ -307,6 +308,11 @@ private:
     // Age of the active chart grid (Popular/TopRated, curated or discover).
     // Default-constructed = never loaded. Drives the 6h TTL (spec 1a).
     std::chrono::steady_clock::time_point chart_loaded_at_{};
+    // The active chart's last first-page load failed. The grid (a saved list,
+    // or what was there) stays, a line or the LoadFailed state says so, and
+    // update() retries (chart_retry_due).
+    bool chart_failed_ = false;
+    std::chrono::steady_clock::time_point chart_attempt_at_{};
     // Last-seen total_pages per discover filter signature (spec 1b) —
     // key = TmdbClient::build_discover_url("", filter, 1).
     std::unordered_map<std::string, int> discover_total_pages_;
@@ -377,6 +383,7 @@ private:
     bool lib_refresh_done_once_ = false;
     // Indexed by mode: Radarr answers for Movies, Sonarr for Tv.
     bool lib_fetch_ok_[2] = {false, false};
+    std::chrono::steady_clock::time_point lib_requested_at_{};
     void activate_foryou();
     void start_foryou_sample(bool background);
     void apply_foryou_pending();

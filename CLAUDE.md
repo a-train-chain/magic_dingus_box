@@ -634,8 +634,8 @@ The Media Browser is a sub-mode of the kiosk that provides movie discovery, down
 ### Data flow
 
 - TMDB → BrowseScreen / SearchScreen (movie discovery)
-- Radarr → DetailScreen (library state, queue management)
-- Prowlarr → AVAILABILITY readout on Detail (release-search seeders, async background thread)
+- Radarr → DetailScreen (library state, queue management). An unanswered library read is never "not in your library" (`decide_library_verdict`): the page uses the last list Radarr gave it, else shows CHECKING YOUR LIBRARY with no buttons, and re-asks every 2 s until answered. Radarr is stopped for every FullPause movie, so this is the normal state for the 20-40 s after one
+- Prowlarr → AVAILABILITY readout on Detail (release-search seeders, async background thread). Counts only what `release_playability.h` says this box can play, and gives way to "Not out at home yet" when `detail_logic.h` `not_out_at_home()` says so (TMDB `release_dates` types 4-6, else 90 days after cinemas; never on missing data or an unset clock)
 - qBittorrent → QueueScreen live overlay (real-time progress; Radarr's queue cache is 30-60s stale)
 - Gluetun → VPN tunnel for all torrent traffic with NAT-PMP port forwarding
 - GStreamer playbin → PlaybackScreen (hardware H.264 decode on Pi 4, software decode on Pi 5, software HEVC fallback on both)
@@ -755,6 +755,28 @@ The exact qBit ownership journal, `.services`, `.services.claims` and their
 and restores the source's committed journals, while new clones discard them.
 The existing TMDB metadata network privacy note still applies below.
 
+### When a service doesn't answer
+
+Radarr and Sonarr are stopped for every FullPause film and unreachable while
+the VPN is down; TMDB needs the internet. **An empty screen may only ever mean
+"empty"**, never "no answer":
+
+- `media_browser/saved_lists.{h,cpp}` keeps the last good body of Radarr's and
+  Sonarr's library and the first page of the four charts, in memory and in
+  `data/media_browser.db.saved-<key>.json`. The name is deliberate: every
+  updater, deploy, clone and first-boot script already keeps or wipes
+  `media_browser.db*`. `get_library_checked()` still reports a failure as a
+  failure; `last_known_library()` / `saved_chart()` are the explicit fallback.
+- **Library** starts from the last known lists and keeps each service's last
+  good one while that service is down, with a line saying it may be old.
+- **Detail** opens an owned film at once from its library record, Play
+  included; TMDB only decorates it (`detail_page_mode`).
+- **Marquee** puts the saved chart up at once and refreshes behind it, keeping
+  the cursor on its title. A failed load is `LoadFailed` ("trying again"), not
+  "No movies in this category", and retries every 10 s; a library that didn't
+  answer is re-asked every 5 s.
+- Not covered: TV episodes. SeriesDetail needs Sonarr's episode list to play.
+
 ### Playback hardware notes
 
 - **Pi 4**: `v4l2h264dec` (hardware H.264) is rank-promoted and used by default
@@ -809,7 +831,11 @@ catch-up).
 - **Shared claims:** MediaBrowser, MovieChannel and Game use one executor.
   A channel film claims while actually playing and releases only after
   **120 seconds** continuously without a channel film; channel surfing
-  retains the claim. MB leave releases its own claim. Only the final claim
+  retains the claim. MB leave releases its own claim, and so does an MB film
+  paused (or left on a season-end card) for **10 minutes**; play claims it
+  again (`kPausedFilmGraceS`, `PlaybackScreen::tick_quiet_hold`). Before
+  that, a film paused overnight kept every download and service stopped for
+  14 hours (2026-12-21). Only the final claim
   restores accumulated consent; a FullPause escalation survives weaker
   claims until then. Pending selections are conservative and cancellable;
   deferred adds wait for aggregate FullPause to clear before readiness checks.
@@ -844,12 +870,23 @@ catch-up).
   `mdb-timeout.conf`, the missing-search `mdb-boot-delay.conf`) are removed
   by the converge once each unit matches the tree — one of them, an empty
   `OnBootSec=` that resets EVERY trigger, stopped the missing-search timer
-  for 10 days (2026-10-14). No container `mem_limit`s, deliberately:
-  measured on a 2 GB Pi 5 (2026-10-03) Byparr idles at ~10 MB but peaks
-  at 762 MB inside a Cloudflare challenge (a cap breaks the indexers
-  behind it), and qBittorrent's ~1 GB peak is reclaimable page cache.
-  Instead compose ranks them for the OOM killer: Byparr
-  `oom_score_adj: 800`, qBittorrent `300`, kiosk `-500`.
+  for 10 days (2026-10-14).
+- **Byparr is the one capped container** (`mem_limit: 700m`,
+  `memswap_limit: 1400m` = RAM + swap). Uncapped, its browser ran a 2 GB
+  Pi 5 out of memory 15 times in five days (2026-12-17 to 21): every
+  >10 s kiosk freeze (13-33 s) and all six watchdog restarts that week
+  were those global OOM kills, set off by opening a film page (the
+  availability search) or the 4 h missing search. The process was always
+  the browser's add-on host at 1.6-2.1 GB. By elimination that is uBlock
+  Origin, which Camoufox force-loads and whose background page is the only
+  one there (the runaway was not reproduced on a test page); the compose
+  entrypoint replaces its manifest with one that runs nothing. Sizes measured on hardware without it: 530 MB for
+  one page, 1250 MB for three at once. qBittorrent stays uncapped (its
+  ~1 GB peak is reclaimable page cache). Ranking for a global OOM: Byparr
+  `oom_score_adj: 800`, qBittorrent `300`, kiosk `-500`. To count kills use
+  `journalctl _TRANSPORT=kernel | grep "Killed process"`; `-k` shows only
+  the current boot. `CONSTRAINT_MEMCG` = contained, `CONSTRAINT_NONE` = the
+  whole box ran out.
 
 ### Quality configuration (3-layer enforcement)
 
@@ -913,7 +950,7 @@ Net effect: every grab is x264 H.264 in the 720p-1080p range, 1-3 GB typical, ha
 ### Confirm Remove flow (4-step orphan-proof cleanup)
 
 1. Cancel any active Radarr queue items for the movie
-2. Walk Radarr history → ask qBit to delete every torrent ever associated with the movie (catches finished+seeding torrents that step 1 misses)
+2. Walk Radarr history → ask qBit to delete every torrent ever associated with the movie (catches finished+seeding torrents that step 1 misses). Use `/api/v3/history/movie?movieId=N`: the paged `/api/v3/history` filters on `movieIds` and silently ignores `movieId`, so until 2026-12 every Remove purged the last ~24 torrents of OTHER movies with their data. `get_movie_download_hashes_checked` also drops any record that names another movie
 3. `Radarr.remove_movie(deleteFiles=true)` — removes movie record + library file
 4. Return to Library
 
@@ -1237,8 +1274,10 @@ by three independent layers:
 3. **Tunnel healthy** — Radarr `/ping` reachable on
    `localhost:7878`. Polled every 10s by the kiosk's
    `VpnHealthMonitor`; three consecutive failures (~30s) flips the
-   in-memory flag and hides MB entries with a "tunnel down" toast.
-   Recovery is silent on the first successful poll.
+   in-memory flag and shows a "VPN down" toast. The Movies row stays and
+   opens (`MoviesRowState::TunnelDown`): the films are on the drive. It
+   used to be hidden, which read as "my movies are gone". Recovery is
+   silent on the first successful poll.
 
 All four torrent-ecosystem services (Prowlarr, Radarr, Byparr,
 qBittorrent) share Gluetun's network namespace. When Gluetun is

@@ -71,8 +71,9 @@ namespace media_browser::ui {
 //     centered "No movie selected" message, no actions.
 //   - TMDB fetch failure: centered "Couldn't fetch movie info from TMDB"
 //     with a [Retry] button. Radarr being unreachable does NOT enter the
-//     error state — DetailScreen still renders TMDB metadata and only
-//     surfaces a banner warning that library actions may fail.
+//     error state — DetailScreen still renders TMDB metadata, uses the last
+//     library Radarr gave it, or shows Mode::LibraryUnknown and re-asks
+//     every 2 s (decide_library_verdict).
 //
 // The decisions above (modes, button rows, profile pick, drain verdicts,
 // every composed string) live in detail_logic.h, pure and Mac-tested; the
@@ -235,12 +236,12 @@ private:
     // decide whether to enter Mode::Error or fall back gracefully on a
     // best-effort field (Radarr unreachable still shows TMDB metadata).
     struct DetailFetchResult {
+        uint64_t gen = 0;   // whose fetch this is; checked again when applied
         std::optional<TmdbMovieDetail> detail;
         std::vector<Movie>             library;
         std::vector<QualityProfile>    profiles;
         bool detail_ok   = false;
         bool library_ok  = false;
-        bool profiles_ok = false;
     };
 
     // Worker entry — runs the synchronous TMDB + Radarr calls off-thread.
@@ -268,9 +269,21 @@ private:
     // resetting tmdb_detail_. When has_file flips true it swaps in the
     // fresh Movie record (crucially, its now-populated file_container_path)
     // and transitions to Mode::InLibraryWithFile so Play appears live.
+    //
+    // Until Radarr has answered at all (library_answered_), the same worker
+    // re-reads the WHOLE library instead, every 2 s; apply_library_verdict()
+    // then settles the page without a "Loading" flash. decide_detail_poll
+    // picks.
     void maybe_repoll_library();                     // called each frame from update()
     void run_library_poll(uint64_t gen, int radarr_id);  // worker body
+    void run_library_lookup(uint64_t gen);           // worker body (whole library)
     void apply_library_poll();                       // drain on render thread
+
+    // Set mode_ / movie_ from a library read (fetch() or the whole-library
+    // poll) and start the availability search if the film isn't owned.
+    // nullopt = Radarr didn't answer.
+    void apply_library_verdict(std::optional<std::vector<Movie>> library,
+                               std::vector<QualityProfile> profiles);
 
     // True readiness predicate — the single source of truth for whether
     // "Play" should be offered AND will succeed. hasFile alone is NOT
@@ -283,6 +296,8 @@ private:
     // current one = Screen::Detail).
     Screen on_activate();
     Screen do_add_to_library();
+    // not_out_at_home for the film on screen, by today's date.
+    bool film_not_out_at_home() const;
     Screen do_search_again();
     Screen do_remove_stage1();
     Screen do_remove_confirm();
@@ -301,6 +316,7 @@ private:
     bool remove_ok_ = false;
     std::string remove_error_;
     int remove_radarr_id_ = -1;            // render-thread only
+    int remove_tmdb_id_ = -1;              // render-thread only
 
     // Async Add-to-Library — same shape as the remove pipeline above.
     // Only radarr_.add_movie() runs on the worker (the profile pick and
@@ -312,6 +328,8 @@ private:
     std::atomic<bool> add_in_flight_{false};
     std::atomic<bool> add_done_{false};
     bool add_ok_ = false;
+    bool add_owned_ = false;               // refused: Radarr already has it
+    std::string add_error_;                // why, when !add_ok_
     int add_tmdb_id_ = -1;                 // render-thread only
 
     // Async Search Again — same shape again. trigger_search is a 5 s-
@@ -365,14 +383,14 @@ private:
     // (Play / Search Again / Remove).
     std::optional<Movie> movie_;
     std::vector<QualityProfile> profiles_;
+    // False while mode_ rests on the last known library
+    // (RadarrClient::last_known_library) or on no read at all.
+    bool library_answered_ = false;
 
-    // True while a download for THIS movie has finished in qBit and Radarr
-    // is copying/importing it into the library (tracked_download_state ==
-    // importing/importPending). Drives the "Downloaded — importing" banner
-    // variant on the InLibraryNoFile screen so the user sees the file is
-    // moments away, not stuck "monitored, awaiting release". Reset on every
-    // state exit (new movie, remove, has_file flip).
-    bool import_in_progress_ = false;
+    // How far THIS movie's download has got (queue_stage), for the
+    // InLibraryNoFile banner. Unknown until the first poll reads the queue;
+    // reset on every state exit (new movie, remove, has_file flip).
+    QueueStage queue_stage_ = QueueStage::Unknown;
 
     std::vector<Button> buttons_;
     int focus_ = 0;
@@ -435,8 +453,11 @@ private:
     // (lib_poll_worker_, below), NOT tmdb_workers_.
     struct LibraryPollResult {
         std::optional<Movie> movie;      // fresh record (has_file + path)
-        bool import_active = false;      // tracked_download_state importing
+        QueueStage queue = QueueStage::Unknown;  // Unknown: not answered
         bool ok = false;                 // Radarr reachable this poll
+        // Whole-library reads only (run_library_lookup).
+        std::optional<std::vector<Movie>> library;
+        std::vector<QualityProfile>       profiles;
     };
     std::atomic<uint64_t> lib_poll_gen_{0};
     std::mutex            lib_poll_mtx_;
@@ -444,7 +465,6 @@ private:
     std::atomic<bool>     lib_poll_ready_{false};
     std::atomic<bool>     lib_poll_inflight_{false};
     std::chrono::steady_clock::time_point last_library_poll_at_{};
-    static constexpr int  kLibraryPollMs = 9000;  // ~9s cadence while awaiting file
     // SINGLE reused thread handle for the poll — NOT tmdb_workers_. A
     // download can run for tens of minutes, firing a poll every 9s; pushing
     // each into tmdb_workers_ (only cleared at destruction) would accumulate

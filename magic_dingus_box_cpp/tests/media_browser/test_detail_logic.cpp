@@ -48,6 +48,8 @@ TEST_CASE("detail: loaded-data cache test", "[detail_logic]") {
     CHECK(detail_has_loaded_data(DetailMode::NotInLibrary));
     CHECK(detail_has_loaded_data(DetailMode::InLibraryNoFile));
     CHECK(detail_has_loaded_data(DetailMode::InLibraryWithFile));
+    // TMDB answered, so re-entry keeps the page; the poll finishes the job.
+    CHECK(detail_has_loaded_data(DetailMode::LibraryUnknown));
 }
 
 TEST_CASE("detail: button row per mode", "[detail_logic]") {
@@ -143,13 +145,134 @@ TEST_CASE("detail: library match and mode", "[detail_logic]") {
     CHECK(mode_for_library_match(&lib[1]) == DetailMode::InLibraryWithFile);
 }
 
+// Radarr is stopped for a movie and takes 20-40 s to come back, so the page
+// opened right after one gets no answer. That used to read as "not in your
+// library": Add to Library on a film the owner has, and a refused add
+// (hardware, 2026-12-21: three of five adds).
+TEST_CASE("detail: an unanswered library read never offers Add",
+          "[detail_logic]") {
+    const LibraryVerdict v =
+        decide_library_verdict(/*library_ok=*/false, /*library=*/{},
+                               /*last_known=*/{}, 20);
+    CHECK(v.mode == DetailMode::LibraryUnknown);
+    CHECK(v.movie == nullptr);
+    CHECK(decide_detail_buttons(DetailMode::LibraryUnknown, false, true).empty());
+}
+
+TEST_CASE("detail: an unanswered read falls back to the last good library",
+          "[detail_logic]") {
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    LibraryVerdict v = decide_library_verdict(false, {}, last, 20);
+    CHECK(v.mode == DetailMode::InLibraryWithFile);
+    CHECK(v.movie == &last[1]);
+    v = decide_library_verdict(false, {}, last, 10);
+    CHECK(v.mode == DetailMode::InLibraryNoFile);
+    CHECK(v.movie == &last[0]);
+    // Absent from an OLD list proves nothing: it may have been added since.
+    CHECK(decide_library_verdict(false, {}, last, 30).mode ==
+          DetailMode::LibraryUnknown);
+}
+
+TEST_CASE("detail: an owned film opens without the internet", "[detail_logic]") {
+    // TMDB only decorates the page; the file is on the drive. No TMDB answer
+    // used to be the Error page: Retry, and no Play.
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    const LibraryVerdict owned = decide_library_verdict(false, {}, last, 20);
+    CHECK(detail_page_mode(/*tmdb_ok=*/false, owned) == DetailMode::InLibraryWithFile);
+    CHECK(detail_page_mode(false, decide_library_verdict(true, last, {}, 10)) ==
+          DetailMode::InLibraryNoFile);
+    CHECK(detail_page_mode(true, owned) == DetailMode::InLibraryWithFile);
+    // Nothing to show for a film we have no record of, whatever Radarr says.
+    CHECK(detail_page_mode(false, decide_library_verdict(true, last, {}, 30)) ==
+          DetailMode::Error);
+    CHECK(detail_page_mode(false, decide_library_verdict(false, {}, last, 30)) ==
+          DetailMode::Error);
+    CHECK(detail_page_mode(true, decide_library_verdict(true, last, {}, 30)) ==
+          DetailMode::NotInLibrary);
+}
+
+TEST_CASE("detail: an answered library read overrides the last good one",
+          "[detail_logic]") {
+    const std::vector<mb::Movie> fresh{movie(10, 1, true)};
+    const std::vector<mb::Movie> last{movie(10, 1, false), movie(20, 2, true)};
+    const LibraryVerdict v = decide_library_verdict(true, fresh, last, 10);
+    CHECK(v.mode == DetailMode::InLibraryWithFile);
+    CHECK(v.movie == &fresh[0]);
+    // Radarr answered and it is not there: removed since. Add is right.
+    CHECK(decide_library_verdict(true, fresh, last, 20).mode ==
+          DetailMode::NotInLibrary);
+}
+
+TEST_CASE("detail: the page re-asks until the library answers",
+          "[detail_logic]") {
+    using P = DetailPoll;
+    using M = DetailMode;
+    CHECK(decide_detail_poll(M::LibraryUnknown, false) == P::Library);
+    // Shown from the last good list: right now, but not confirmed. A file
+    // replaced or removed since would leave the page wrong for good.
+    CHECK(decide_detail_poll(M::InLibraryWithFile, false) == P::Library);
+    CHECK(decide_detail_poll(M::InLibraryNoFile, false) == P::Library);
+    // Radarr answered: only an awaited download is still worth watching.
+    CHECK(decide_detail_poll(M::InLibraryNoFile, true) == P::File);
+    CHECK(decide_detail_poll(M::InLibraryWithFile, true) == P::None);
+    CHECK(decide_detail_poll(M::NotInLibrary, true) == P::None);
+    // A refused add puts the page back to unknown after an answered read.
+    CHECK(decide_detail_poll(M::LibraryUnknown, true) == P::Library);
+    for (bool answered : {false, true}) {
+        CHECK(decide_detail_poll(M::Loading, answered) == P::None);
+        CHECK(decide_detail_poll(M::Error, answered) == P::None);
+        CHECK(decide_detail_poll(M::NoTmdb, answered) == P::None);
+    }
+    // Quick while the page may be wrong; the old 9 s while a file is awaited.
+    CHECK(detail_poll_interval_ms(P::Library) == 2000);
+    CHECK(detail_poll_interval_ms(P::File) == 9000);
+}
+
+TEST_CASE("detail: the waiting page says so and that it updates by itself",
+          "[detail_logic]") {
+    // The health flag IS a Radarr ping, so a dead tunnel lands on this page
+    // too, and there "starting" would be a promise nobody keeps.
+    const BannerView down = library_unknown_banner(/*vpn_healthy=*/false);
+    CHECK(down.text == "VPN TUNNEL DOWN" + kBullet +
+                           "Can't check your library until it reconnects " +
+                           kDash + " this page updates by itself");
+    CHECK(down.tone == MbTone::Highlight2);
+    const BannerView b = library_unknown_banner(/*vpn_healthy=*/true);
+    CHECK(b.text == "CHECKING YOUR LIBRARY" + kBullet +
+                        "The movie service hasn't answered yet " + kDash +
+                        " this page updates by itself");
+    CHECK(b.tone == MbTone::Accent);
+}
+
+TEST_CASE("detail: a refused add for a film already owned is not a failure",
+          "[detail_logic]") {
+    // Radarr's own body, as RadarrClient reports it.
+    const std::string refused =
+        "HTTP 400: [ { \"propertyName\": \"TmdbId\", \"errorMessage\": "
+        "\"This movie has already been added\", \"errorCode\": "
+        "\"MovieExistsValidator\" } ]";
+    CHECK(add_refused_as_owned(refused));
+    CHECK_FALSE(add_refused_as_owned("HTTP 400: [ { \"errorMessage\": "
+                                     "\"Invalid Path\" } ]"));
+    CHECK_FALSE(add_refused_as_owned("curl: Timeout was reached"));
+    CHECK_FALSE(add_refused_as_owned(""));
+
+    CHECK(decide_add_drain(false, true, 5, 5) == AddDrain::AlreadyOwned);
+    CHECK(decide_add_drain(false, true, 6, 5) == AddDrain::AlreadyOwned);
+    // A successful add never reads the refusal flag.
+    CHECK(decide_add_drain(true, true, 5, 5) == AddDrain::Success);
+}
+
 TEST_CASE("detail: queue import probe — the first row for the movie decides",
           "[detail_logic]") {
-    CHECK_FALSE(queue_shows_import({}, 7));
-    CHECK(queue_shows_import({qitem(3, "downloading"), qitem(7, "importing")}, 7));
-    CHECK(queue_shows_import({qitem(7, "importPending")}, 7));
-    CHECK_FALSE(queue_shows_import({qitem(7, "downloading"), qitem(7, "importing")}, 7));
-    CHECK_FALSE(queue_shows_import({qitem(3, "importing")}, 7));
+    CHECK(queue_stage({}, 7) == QueueStage::NotQueued);
+    CHECK(queue_stage({qitem(3, "downloading"), qitem(7, "importing")}, 7) ==
+          QueueStage::Importing);
+    CHECK(queue_stage({qitem(7, "importPending")}, 7) == QueueStage::Importing);
+    CHECK(queue_stage({qitem(7, "downloading"), qitem(7, "importing")}, 7) ==
+          QueueStage::Found);
+    CHECK(queue_stage({qitem(7, "")}, 7) == QueueStage::Found);
+    CHECK(queue_stage({qitem(3, "importing")}, 7) == QueueStage::NotQueued);
 }
 
 TEST_CASE("detail: library poll drain", "[detail_logic]") {
@@ -168,30 +291,84 @@ TEST_CASE("detail: library poll drain", "[detail_logic]") {
 }
 
 TEST_CASE("detail: worker drains", "[detail_logic]") {
-    CHECK(decide_add_drain(false, 5, 5) == AddDrain::Failed);
-    CHECK(decide_add_drain(true, 6, 5) == AddDrain::OtherMovie);
-    CHECK(decide_add_drain(true, 5, 5) == AddDrain::Success);
+    CHECK(decide_add_drain(false, false, 5, 5) == AddDrain::Failed);
+    CHECK(decide_add_drain(true, false, 6, 5) == AddDrain::OtherMovie);
+    CHECK(decide_add_drain(true, false, 5, 5) == AddDrain::Success);
 
-    CHECK(decide_remove_drain(false, true, 1, 1) == RemoveDrain::Failed);
-    CHECK(decide_remove_drain(true, true, 2, 1) == RemoveDrain::OtherMovie);
-    CHECK(decide_remove_drain(true, true, 1, 1) == RemoveDrain::Removed);
-    // No record on screen any more: still the removed path.
-    CHECK(decide_remove_drain(true, false, 0, 1) == RemoveDrain::Removed);
+    CHECK(decide_remove_drain(false, 5, 5) == RemoveDrain::Failed);
+    CHECK(decide_remove_drain(true, 5, 5) == RemoveDrain::Removed);
+    // Keyed on the page's film, not on its library record: a page still
+    // loading has none yet, and used to be thrown to Library by the previous
+    // film's remove.
+    CHECK(decide_remove_drain(true, 6, 5) == RemoveDrain::OtherMovie);
 
     auto v = decide_search_drain(true, true);
-    CHECK(v.banner == std::optional<std::string>("Search triggered"));
+    CHECK(v.banner == std::optional<std::string>("Looking for a download now"));
     CHECK_FALSE(v.toast);
     v = decide_search_drain(true, false);
     CHECK_FALSE(v.banner.has_value());
     CHECK_FALSE(v.toast);
     v = decide_search_drain(false, true);
-    CHECK(v.banner == std::optional<std::string>("Search failed"));
+    CHECK(v.banner == std::optional<std::string>("Search didn't start"));
     CHECK(v.toast);
     v = decide_search_drain(false, false);
     CHECK_FALSE(v.banner.has_value());
     CHECK(v.toast);
     CHECK(std::string(search_failed_toast()) ==
-          "Search didn't start " + kDash + " Radarr didn't answer; try again");
+          "Search didn't start " + kDash +
+              " the movie service didn't answer; try again");
+}
+
+TEST_CASE("detail: what adding a film says", "[detail_logic]") {
+    // Adding starts a SEARCH. "Downloading" was a promise nothing had checked.
+    CHECK(added_toast(false) == "Added " + kDash + " looking for a download");
+    CHECK(added_toast(true) == "Added " + kDash +
+                                   " not out at home yet; early downloads "
+                                   "are usually fakes");
+    CHECK(add_failed_message("Timeout was reached") ==
+          "Couldn't add it " + kDash +
+              " the movie service didn't answer; try again");
+    // It did answer: "didn't answer; try again" would send the owner round in
+    // circles (a missing root folder doesn't fix itself).
+    for (const char* answered : {"HTTP 500: {}", "No root folder configured in Radarr",
+                                 "Radarr lookup returned no results", ""}) {
+        INFO(answered);
+        CHECK(add_failed_message(answered) ==
+              "Couldn't add it " + kDash +
+                  " the movie service had a problem with it; try again later");
+    }
+    CHECK(std::string(add_not_ready_message()) ==
+          "Can't add it yet " + kDash +
+              " the movie service isn't answering; try again soon");
+}
+
+TEST_CASE("detail: whether a film is out at home", "[detail_logic]") {
+    const std::string today = "2026-12-21";
+    const auto film = [](const char* cinema, const char* home) {
+        mb::TmdbMovieDetail d;
+        d.release_date = cinema;
+        d.home_release_date = home;
+        return d;
+    };
+    // A known home release settles it, both ways and to the day.
+    CHECK_FALSE(not_out_at_home(film("2026-12-01", "2026-12-21"), today));
+    CHECK(not_out_at_home(film("2026-12-01", "2026-12-22"), today));
+    // Long after the cinema run, a "future" home date is a reissue.
+    CHECK_FALSE(not_out_at_home(film("1972-03-24", "2027-03-01"), today));
+    CHECK(not_out_at_home(film("", "2027-03-01"), today));
+    // None known: not until 90 days after cinemas, as Radarr counts it.
+    CHECK(not_out_at_home(film("2027-05-01", ""), today));
+    CHECK(not_out_at_home(film("2026-12-20", ""), today));
+    CHECK(not_out_at_home(film("2026-09-23", ""), today));        // 89 days
+    CHECK_FALSE(not_out_at_home(film("2026-09-22", ""), today));  // 90 days
+    CHECK_FALSE(not_out_at_home(film("1999-03-30", ""), today));
+    // Missing or odd data never warns, nor does a clock that isn't set yet
+    // (the Pi has no battery clock: every film is in 1970's future).
+    CHECK_FALSE(not_out_at_home(film("", ""), today));
+    CHECK_FALSE(not_out_at_home(film("soon", "tba"), today));
+    CHECK_FALSE(not_out_at_home(film("2026-13-45", ""), today));
+    CHECK_FALSE(not_out_at_home(film("2027-05-01", ""), ""));
+    CHECK_FALSE(not_out_at_home(film("1999-03-30", ""), "1970-01-01"));
 }
 
 TEST_CASE("detail: formatters", "[detail_logic]") {
@@ -280,34 +457,92 @@ TEST_CASE("detail: header, meta and small copy", "[detail_logic]") {
 
 TEST_CASE("detail: availability readout", "[detail_logic]") {
     using S = mb::ProwlarrClient::State;
-    auto v = availability_view(S::Searching, "", std::nullopt);
+    auto v = availability_view(S::Searching, std::nullopt, false);
     CHECK(v.body == availability_searching_message());
     CHECK(v.tone == MbTone::Dim);
     CHECK(v.alpha == 0.85f);
-    CHECK(availability_view(S::Idle, "", std::nullopt).body ==
+    CHECK(availability_view(S::Idle, std::nullopt, false).body ==
           availability_searching_message());
 
-    v = availability_view(S::Failed, "timeout", std::nullopt);
-    CHECK(v.body == "Sources unavailable: timeout");
+    v = availability_view(S::Failed, std::nullopt, false);
+    CHECK(v.body == "Couldn't check for downloads" + kBullet +
+                        "You can still add it");
     CHECK(v.tone == MbTone::Highlight2);
     CHECK(v.alpha == 0.95f);
 
-    v = availability_view(S::Ready, "", std::nullopt);
-    CHECK(v.body == "No sources found" + kBullet +
-                        "Add anyway and Radarr will keep watching");
+    v = availability_view(S::Ready, std::nullopt, false);
+    CHECK(v.body == "No downloads found" + kBullet +
+                        "Add it and the box keeps looking");
     CHECK(v.tone == MbTone::Highlight2);
     mb::ReleaseSummary sum;
-    v = availability_view(S::Ready, "", sum);  // zero releases
+    v = availability_view(S::Ready, sum, false);  // zero releases
     CHECK(v.tone == MbTone::Highlight2);
+
+    // Only 4K/HDR and the like: nothing here would play.
+    sum.unplayable_releases = 7;
+    v = availability_view(S::Ready, sum, false);
+    CHECK(v.body == "None found that play here" + kBullet +
+                        "Add it to keep looking");
+    CHECK(v.tone == MbTone::Highlight2);
+
+    // Listed, but with nobody to download from.
+    sum.total_releases = 3;
+    v = availability_view(S::Ready, sum, false);
+    CHECK(v.body == "3 found, but nobody is sharing them right now");
+    CHECK(v.tone == MbTone::Highlight2);
+    sum.total_releases = 1;
+    CHECK(availability_view(S::Ready, sum, false).body ==
+          "1 found, but nobody is sharing it right now");
 
     sum.total_releases = 4;
     sum.best_seeders = 30;
     sum.total_seeders = 51;
-    v = availability_view(S::Ready, "", sum);
+    v = availability_view(S::Ready, sum, false);
     CHECK(v.body == "30 seeders (best)" + kBullet + "4 releases" + kBullet +
                         "51 total seeders");
     CHECK(v.tone == MbTone::Highlight1);
     CHECK(v.alpha == 0.95f);
+
+    // Not out at home: the same numbers in green would sell a fake, and the
+    // warning doesn't wait for the search.
+    for (const auto st : {S::Idle, S::Searching, S::Failed, S::Ready}) {
+        v = availability_view(st, sum, true);
+        CHECK(v.body == "Not out at home yet" + kBullet +
+                            "Almost all downloads are fakes");
+        CHECK(v.tone == MbTone::Highlight2);
+        CHECK(v.alpha == 0.95f);
+    }
+}
+
+TEST_CASE("detail: download messages fit a 4:3 screen", "[detail_logic]") {
+    // One line, cut with "..." past the edge. On the 960-wide canvas the
+    // column holds 500 px of DejaVu Sans Mono at 14 px (7.24 px a character):
+    // 69 characters, 14 of them the "AVAILABILITY" label.
+    const auto chars = [](const std::string& s) {
+        return std::count_if(s.begin(), s.end(), [](char c) {
+            return (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+        });
+    };
+    using S = mb::ProwlarrClient::State;
+    mb::ReleaseSummary unplayable, unshared;
+    unplayable.unplayable_releases = 12;
+    unshared.total_releases = 120;
+    for (const auto& body : {availability_view(S::Failed, std::nullopt, false).body,
+                             availability_view(S::Ready, std::nullopt, false).body,
+                             availability_view(S::Ready, unplayable, false).body,
+                             availability_view(S::Ready, unshared, false).body,
+                             availability_view(S::Ready, std::nullopt, true).body}) {
+        INFO(body);
+        CHECK(chars(body) <= 55);
+    }
+    for (const auto stage : {QueueStage::Unknown, QueueStage::NotQueued,
+                             QueueStage::Found, QueueStage::Importing}) {
+        for (const bool prerelease : {false, true}) {
+            const std::string text = awaiting_file_banner(stage, prerelease).text;
+            INFO(text);
+            CHECK(chars(text) <= 69);
+        }
+    }
 }
 
 TEST_CASE("detail: banners", "[detail_logic]") {
@@ -318,15 +553,30 @@ TEST_CASE("detail: banners", "[detail_logic]") {
     CHECK_FALSE(vpn_banner_applies(false, false, DetailMode::NotInLibrary));
     CHECK(std::string(vpn_down_banner_text()).rfind("VPN TUNNEL DOWN", 0) == 0);
 
-    auto b = awaiting_file_banner(true, true);  // importing wins
+    auto b = awaiting_file_banner(QueueStage::Importing, true);  // importing wins
     CHECK(b.tone == MbTone::Highlight1);
     CHECK(b.text.rfind("DOWNLOADED", 0) == 0);
-    b = awaiting_file_banner(false, true);
+    // A download is under way: "still looking" was the banner until it ended.
+    b = awaiting_file_banner(QueueStage::Found, false);
+    CHECK(b.tone == MbTone::Highlight1);
+    CHECK(b.text == "DOWNLOAD FOUND" + kBullet + "See Queue for how it's going");
+    b = awaiting_file_banner(QueueStage::Found, true);
     CHECK(b.tone == MbTone::Highlight2);
-    CHECK(b.text.rfind("IN THEATERS", 0) == 0);
-    b = awaiting_file_banner(false, false);
+    CHECK(b.text == "NOT OUT AT HOME YET" + kBullet +
+                        "The download in the Queue is probably fake");
+    b = awaiting_file_banner(QueueStage::Unknown, false);  // queue not read yet
     CHECK(b.tone == MbTone::Dim);
-    CHECK(b.text.rfind("MONITORED", 0) == 0);
+    CHECK(b.text == "CHECKING FOR A DOWNLOAD");
+    CHECK(awaiting_file_banner(QueueStage::Unknown, true).text ==
+          awaiting_file_banner(QueueStage::NotQueued, true).text);
+    b = awaiting_file_banner(QueueStage::NotQueued, true);
+    CHECK(b.tone == MbTone::Highlight2);
+    CHECK(b.text == "NOT OUT AT HOME YET" + kBullet +
+                        "Downloads now are almost always fakes");
+    b = awaiting_file_banner(QueueStage::NotQueued, false);
+    CHECK(b.tone == MbTone::Dim);
+    CHECK(b.text == "STILL LOOKING" + kBullet +
+                        "Checks for new uploads about every 30 minutes");
 
     CHECK(runtime_mismatch_text(3, 120) ==
           "FILE LOOKS WRONG" + kBullet + "3 min file vs 120 min expected " + kDash +

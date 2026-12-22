@@ -326,6 +326,7 @@ if(BUILD_KIOSK)
             src/media_browser/library/watch_store.cpp
             src/media_browser/channels/movie_library.cpp
             src/media_browser/channels/movie_library_store.cpp
+            src/media_browser/saved_lists.cpp
             src/media_browser/channels/movie_channels.cpp
             # The one libcurl transport every MB HTTP call goes through
             # (dual-listed: also in MEDIA_BROWSER_SOURCES for the tests).
@@ -493,6 +494,7 @@ file(COPY ${CMAKE_SOURCE_DIR}/data DESTINATION ${CMAKE_BINARY_DIR}
     # Private owner movie titles and device pause ownership are runtime-only.
     PATTERN "movie_library.json" EXCLUDE
     PATTERN "movie_library.json.tmp" EXCLUDE
+    PATTERN "media_browser.db*" EXCLUDE
     PATTERN "qbit_paused_by_kiosk" EXCLUDE
     PATTERN "qbit_paused_by_kiosk.tmp" EXCLUDE
     PATTERN "qbit_paused_by_kiosk.services" EXCLUDE
@@ -516,6 +518,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/dev_data)
         # Private owner movie titles and device pause ownership are runtime-only.
         PATTERN "movie_library.json" EXCLUDE
         PATTERN "movie_library.json.tmp" EXCLUDE
+        PATTERN "media_browser.db*" EXCLUDE
         PATTERN "qbit_paused_by_kiosk" EXCLUDE
         PATTERN "qbit_paused_by_kiosk.tmp" EXCLUDE
         PATTERN "qbit_paused_by_kiosk.services" EXCLUDE
@@ -570,6 +573,7 @@ if(ENABLE_MEDIA_BROWSER)
         src/media_browser/library/watch_store.cpp
         src/media_browser/channels/movie_library.cpp
         src/media_browser/channels/movie_library_store.cpp
+        src/media_browser/saved_lists.cpp
         # Snapshot durable-write sink; the kiosk gets this from APP_SOURCES.
         src/app/media_info.cpp
         src/media_browser/channels/movie_channels.cpp
@@ -624,6 +628,7 @@ if(ENABLE_MEDIA_BROWSER)
         tests/media_browser/test_movie_drive.cpp
         tests/media_browser/test_movie_library.cpp
         tests/media_browser/test_movie_library_store.cpp
+        tests/media_browser/test_saved_lists.cpp
         tests/media_browser/test_movie_channels.cpp
         tests/media_browser/test_library_db.cpp
         tests/media_browser/test_watch_store.cpp

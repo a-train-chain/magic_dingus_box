@@ -10,6 +10,8 @@
 
 namespace media_browser {
 
+class SavedLists;
+
 // MediaKind and the kind-aware MediaRef key live in media_ref.h (included
 // above).
 //
@@ -72,6 +74,9 @@ struct TmdbMovieDetail {
     double rating = 0.0;
     int vote_count = 0;             // Number of TMDB user ratings.
     std::string release_date;       // ISO yyyy-mm-dd (full date, not just year).
+    // First digital, disc or TV release in any country, same format. Empty
+    // when TMDB lists none, which does not mean there isn't one.
+    std::string home_release_date;
     std::string original_language;  // ISO 639-1 2-letter code (en, fr, ja, ...).
     std::vector<std::string> genres;     // Display names, in TMDB order.
     std::vector<std::string> cast_top;   // Up to 6 actor names from credits.cast.
@@ -163,10 +168,20 @@ struct Genre {
 
 // Low-dependency HTTP client for The Movie Database (TMDB) v3 API.
 // Uses libcurl for HTTP and jsoncpp for parsing. Auth key is required.
+// The two charts the Marquee shows, for each kind.
+enum class TmdbChart { Popular, TopRated };
+
 class TmdbClient {
 public:
     explicit TmdbClient(std::string api_key);
-    ~TmdbClient();
+    virtual ~TmdbClient();
+
+    // The first page of a chart as TMDB last answered it, from this run or
+    // an earlier one (saved_lists.h). ok=false and no hits when none is
+    // saved. The four chart calls below keep it up to date.
+    TmdbList saved_chart(MediaKind kind, TmdbChart chart) const;
+    // Borrowed; outlives the client. Set once, before any thread calls it.
+    void set_saved_lists(SavedLists* saved) { saved_lists_ = saved; }
 
     // Per-THREAD cancellation for every call made on the current thread
     // while the guard is alive. When *flag becomes true, an in-flight
@@ -277,6 +292,7 @@ public:
                                              int page);
 
     static std::string build_tv_detail_url(const std::string& api_key, int tmdb_id);
+    static std::string build_movie_detail_url(const std::string& api_key, int tmdb_id);
     static std::string build_tv_genres_url(const std::string& api_key);
 
     // Testing / diagnostics. Copy under the error mutex — screens read
@@ -296,14 +312,21 @@ public:
     // main.cpp logs the same condition at startup.
     bool has_api_key() const { return !api_key_.empty(); }
 
+protected:
+    // Virtual so tests can replace the transport, like the other clients.
+    virtual std::string http_get(const std::string& url);
+
 private:
-    std::string http_get(const std::string& url);
+    // Fetch one chart page; page 1 with entries becomes the saved chart.
+    TmdbList fetch_chart(const std::string& url, int page, MediaKind kind,
+                         TmdbChart chart);
 
     void set_error(std::string msg) {
         std::lock_guard<std::mutex> lk(err_mtx_);
         last_error_ = std::move(msg);
     }
 
+    SavedLists* saved_lists_ = nullptr;
     std::string api_key_;
     mutable std::mutex err_mtx_;
     std::string last_error_;  // guarded by err_mtx_ — set_error()/last_error()

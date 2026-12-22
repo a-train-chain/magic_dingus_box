@@ -42,6 +42,7 @@
 #include "media_browser/mb_entry_gate.h"
 #include "media_browser/mb_host.h"
 #include "media_browser/mb_services.h"
+#include "media_browser/saved_lists.h"
 #include "media_browser/channels/movie_channels.h"
 #endif
 #include "app/app_state.h"
@@ -707,9 +708,16 @@ int main(int /* argc */, char* /* argv */[]) {
                                             playlist_directory);
     
 #ifdef MEDIA_BROWSER_ENABLED
+    // The last good Radarr / Sonarr / TMDB lists (saved_lists.h). Read here,
+    // before the render loop; declared first so it outlives every client.
+    media_browser::SavedLists saved_lists(config::get_media_db_file() + ".saved-");
+    saved_lists.load();
     // Shared clients outlive the library worker and Media Browser screens.
     media_browser::MbServiceClients mb_clients =
         media_browser::make_service_clients();
+    mb_clients.radarr->set_saved_lists(&saved_lists);
+    mb_clients.sonarr->set_saved_lists(&saved_lists);
+    mb_clients.tmdb->set_saved_lists(&saved_lists);
     app::MovieLibraryStore movie_library(
         config::get_data_path() + "/movie_library.json",
         media_browser::make_movie_library_fetch(*mb_clients.radarr),
@@ -1408,7 +1416,7 @@ int main(int /* argc */, char* /* argv */[]) {
         if (vpn_health_monitor) {
             bool now = state.media_browser_vpn_healthy;
             if (prev_vpn_healthy && !now) {
-                ui::Toast::show("Media Browser unavailable — VPN tunnel down");
+                ui::Toast::show(media_browser::kVpnDownToast);
             }
             prev_vpn_healthy = now;
         }
@@ -3502,6 +3510,9 @@ int main(int /* argc */, char* /* argv */[]) {
 #ifdef MEDIA_BROWSER_ENABLED
         if (!movie_library.flush_until(persist_deadline)) {
             LOG_WARN("Shutdown: movie_library.json write did not finish in time");
+        }
+        if (!saved_lists.flush_until(persist_deadline)) {
+            LOG_WARN("Shutdown: a saved list write did not finish in time");
         }
         if (!watch_store.flush_until(persist_deadline)) {
             LOG_WARN("Shutdown: watch history write did not finish in time — "

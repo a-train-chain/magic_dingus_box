@@ -97,6 +97,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 AM; manually chosen programmes finish whole.
 
 ### Fixed
+- **Movies no longer looks empty when something is offline.** With no
+  internet, the VPN down or the movie service still starting, screens said
+  there were no movies, or Movies vanished from the menu. Now:
+  - The Marquee shows the last list it had straight away, refreshes it, and
+    keeps trying by itself if it can't.
+  - Movies stays in the menu when the VPN is down.
+  - A movie you own opens with Play even without the internet.
+  - TV shows stay in the Library while their service restarts.
+- **Removing a movie no longer deletes other movies' downloads.** Remove
+  asked for one movie's download history, got everyone's, and deleted the
+  torrents of the last couple of dozen downloads along with the right one.
+  Movies already in the library kept their files, but a download still in
+  progress could be lost.
+- **A movie you own no longer offers "Add to Library".** Opening one in the
+  first moments after another movie ended, while the movie service was
+  still starting, showed it as not owned, and adding it failed. The page
+  now uses what it already knew, or says it is checking and updates itself.
+- **Backing out of a movie page before it loads no longer mixes it into the
+  next one.** The next movie could briefly show the first one's title above
+  its own Add and Remove buttons. A Remove that finishes after you have
+  moved on no longer pulls you off the page you are on.
+- **A paused movie no longer stops your downloads all night.** After ten
+  minutes on pause, downloads and the movie services start again; they stop
+  as soon as you press play.
+- **Movies says what is really happening with a download.** A film that
+  isn't out at home yet now says so before you add it, instead of showing
+  the seeders of fake copies in green. Copies this box can't play are no
+  longer counted. Adding a film says "looking for a download" rather than
+  "downloading", and the Queue says when nothing has been found yet.
+- **"Pick a source" waits for slow download sites.** One slow site made it
+  give up and say "No releases found"; it now waits up to 100 seconds, and
+  says so when there was no answer. "Radarr's pick" no longer marks a copy
+  Radarr has already turned down.
 - **Stuck downloads are replaced by themselves.** The box only gave up on a
   copy when nothing at all had arrived. One that stopped part-way, crawled,
   or never even started stayed in the Queue and blocked every other copy:
@@ -157,6 +190,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retried on up to three starts and never repeated once done, so an
   interrupted first start can't leave the original box's data behind or
   wipe anything you have added since.
+- **The TV no longer freezes while the box looks for downloads.** Checking
+  some download sites opens a hidden browser, which could use up all the
+  box's memory: opening a movie page, or the search that runs every four
+  hours, froze the picture for up to half a minute or restarted the TV
+  app. That browser now loads much less and has a fixed memory limit. The
+  change takes effect the next time the box starts.
 - **Playback quiet mode preserves pause ownership.** Movie channels hold
   the same quiet-mode claim as Movies and games, with a 120-second grace
   after the last channel film stops. Only kiosk-owned torrents, caps and

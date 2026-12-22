@@ -1,5 +1,6 @@
 #include "media_browser/radarr/radarr_client.h"
 #include "media_browser/radarr/radarr_parsers.h"
+#include "media_browser/saved_lists.h"
 #include "media_browser/http/http_request.h"
 
 #include <curl/curl.h>
@@ -176,13 +177,30 @@ std::vector<MovieSearchHit> RadarrClient::lookup(const std::string& query) try {
 std::optional<std::vector<Movie>> RadarrClient::get_library_checked() try {
     auto resp = http_get("/api/v3/movie");
     if (resp.empty()) return std::nullopt;
-    return RadarrParsers::parse_movie_list(resp);
+    auto library = RadarrParsers::parse_movie_list(resp);
+    if (library.empty() && !is_empty_json_array(resp)) {
+        // A 200 with an error page or object in it. Not an empty library.
+        spdlog::warn("[radarr] get_library_checked: the answer is not a list");
+        return std::nullopt;
+    }
+    last_known_.set(library);
+    if (saved_lists_ != nullptr) saved_lists_->save(SavedLists::kMovies, std::move(resp));
+    return library;
 } catch (const std::exception& e) {
     // Unexpected JSON shape/type (Json::LogicError): report failure — the
     // empty/nullopt/false this returns is each method's normal failure
     // value — instead of letting it escape into a worker and terminate.
     spdlog::error("[radarr] get_library_checked: unexpected response shape: {}", e.what());
     return {};
+}
+
+void RadarrClient::set_saved_lists(SavedLists* saved) try {
+    saved_lists_ = saved;
+    if (saved == nullptr) return;
+    const std::string body = saved->get(SavedLists::kMovies);
+    if (!body.empty()) last_known_.set(RadarrParsers::parse_movie_list(body));
+} catch (const std::exception& e) {
+    spdlog::error("[radarr] saved library: unexpected shape: {}", e.what());
 }
 
 std::vector<Movie> RadarrClient::get_library() {
@@ -192,7 +210,24 @@ std::vector<Movie> RadarrClient::get_library() {
 std::optional<Movie> RadarrClient::get_movie(int radarr_id) try {
     auto resp = http_get("/api/v3/movie/" + std::to_string(radarr_id));
     if (resp.empty()) return std::nullopt;
-    return RadarrParsers::parse_movie(resp);
+    auto movie = RadarrParsers::parse_movie(resp);
+    if (movie) {
+        // A download landed (or its file went): the film page polls one film,
+        // and the last known library must not say otherwise.
+        last_known_.edit([&](std::vector<Movie>& all) {
+            for (auto& x : all) {
+                if (x.radarr_id != movie->radarr_id) continue;
+                if (x.has_file == movie->has_file &&
+                    x.file_container_path == movie->file_container_path) {
+                    return false;
+                }
+                x = *movie;
+                return true;
+            }
+            return false;
+        });
+    }
+    return movie;
 } catch (const std::exception& e) {
     // Unexpected JSON shape/type (Json::LogicError): report failure — the
     // empty/nullopt/false this returns is each method's normal failure
@@ -353,7 +388,17 @@ bool RadarrClient::remove_movie(int radarr_id, bool delete_files) {
     // In-band verdict: this call's own status line, nothing shared. The
     // old last_error().empty() read could be false-failed by a concurrent
     // library-poll error landing in the window after a successful DELETE.
-    return code > 0 && code < 400;
+    const bool removed = code > 0 && code < 400;
+    if (removed) {
+        last_known_.edit([&](std::vector<Movie>& all) {
+            all.erase(std::remove_if(all.begin(), all.end(),
+                                     [&](const Movie& x) { return x.radarr_id == radarr_id; }),
+                      all.end());
+            return true;
+        });
+        if (saved_lists_ != nullptr) saved_lists_->drop_entry(SavedLists::kMovies, radarr_id);
+    }
+    return removed;
 }
 
 bool RadarrClient::trigger_search(int radarr_id) {
@@ -420,34 +465,32 @@ GrabOutcome RadarrClient::grab_release(const Json::Value& release) {
     return GrabOutcome::Unknown;
 }
 
-std::vector<Json::Value>
+std::optional<std::vector<Json::Value>>
 RadarrClient::get_releases_for_movie(int radarr_movie_id) try {
-    // Interactive search — Radarr hits every Prowlarr-synced indexer
-    // synchronously and merges results. Empirically takes 10-30s on a
-    // 5-indexer pool; the standard 5s http_get timeout truncates the
-    // call and returns empty (manifesting as "No releases found" in the
-    // picker UI).
+    // Interactive search: Radarr asks every Prowlarr-synced indexer and
+    // answers only once the slowest one has. Usually 10-30 s, but one site
+    // behind a Cloudflare check took 72 s on hardware (2026-12), and at the
+    // old 45 s that came out as "No releases found".
     std::string resp = http_get_long(
         "/api/v3/release?movieId=" + std::to_string(radarr_movie_id),
-        /*timeout_secs=*/45);
-    std::vector<Json::Value> out;
-    if (resp.empty()) return out;
+        /*timeout_secs=*/100);
+    if (resp.empty()) return std::nullopt;
     Json::CharReaderBuilder b;
     Json::Value root;
     std::string err;
     std::istringstream is(resp);
-    if (!Json::parseFromStream(b, is, &root, &err)) return out;
-    if (!root.isArray()) return out;
+    if (!Json::parseFromStream(b, is, &root, &err) || !root.isArray()) {
+        spdlog::warn("[radarr] get_releases_for_movie: the answer is not a list");
+        return std::nullopt;
+    }
+    std::vector<Json::Value> out;
     for (const auto& r : root) {
         if (r.isObject()) out.push_back(r);  // callers .get() on each
     }
     return out;
 } catch (const std::exception& e) {
-    // Unexpected JSON shape/type (Json::LogicError): report failure — the
-    // empty/nullopt/false this returns is each method's normal failure
-    // value — instead of letting it escape into a worker and terminate.
     spdlog::error("[radarr] get_releases_for_movie: unexpected response shape: {}", e.what());
-    return {};
+    return std::nullopt;
 }
 
 std::vector<std::string>
@@ -458,21 +501,20 @@ RadarrClient::get_movie_download_hashes(int movie_id) {
 
 std::optional<std::vector<std::string>>
 RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
-    // Radarr's /api/v3/history endpoint takes movieId as a filter and
-    // returns events newest-first. We pull a generous pageSize because
-    // grabbed/imported/failed events for a single movie can pile up
-    // when the user re-grabs (e.g. cancelled the wrong release once
-    // and re-added). 50 entries covers any realistic re-grab chain.
-    auto resp = http_get("/api/v3/history?movieId="
-                         + std::to_string(movie_id)
-                         + "&pageSize=50");
+    // /history/movie, NOT the paged /history: the paged endpoint's filter is
+    // `movieIds`, and it silently ignores `movieId` — so until 2026-12 this
+    // returned the last 50 events of EVERY movie, and Confirm Remove deleted
+    // other movies' torrents with their data (22-24 of 24 per removal,
+    // measured on hardware). /history/movie is unpaged: a bare array of all
+    // this movie's events, newest first.
+    auto resp = http_get("/api/v3/history/movie?movieId="
+                         + std::to_string(movie_id));
     if (resp.empty()) return std::nullopt;
 
     // Parse manually rather than going through RadarrParsers — we only
     // need one specific field (downloadId) and the history shape is
     // not used elsewhere, so adding a HistoryEntry type to radarr_types
-    // would be over-engineering. The body is a paged result with
-    // {records: [...], page, totalRecords}.
+    // would be over-engineering.
     Json::CharReaderBuilder rb;
     Json::Value root;
     std::string err;
@@ -487,8 +529,7 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
     if (root.isObject() && root.isMember("records")) {
         records = &root["records"];
     } else if (root.isArray()) {
-        // Older Radarr versions return a bare array.
-        records = &root;
+        records = &root;  // what /history/movie returns
     }
     if (!records || !records->isArray()) return std::nullopt;  // unknown shape = no answer
 
@@ -500,6 +541,9 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
     out.reserve(4);  // realistically 1-2 per movie
     for (const auto& r : *records) {
         if (!r.isObject()) continue;
+        // The caller deletes these torrents WITH their data, so a record is
+        // used only when it names this movie — never on the filter's word.
+        if (r.get("movieId", 0).asInt() != movie_id) continue;
         std::string id = r.get("downloadId", "").asString();
         if (id.empty()) continue;
         // Lowercase normalize — Radarr emits uppercase hex, qBit hash
@@ -523,7 +567,8 @@ RadarrClient::get_movie_download_hashes_checked(int movie_id) try {
 std::vector<RadarrClient::HistoryEvent>
 RadarrClient::get_history(int radarr_movie_id, int page_size) try {
     std::vector<HistoryEvent> out;
-    std::string path = "/api/v3/history?movieId=" + std::to_string(radarr_movie_id) +
+    // `movieIds`, plural: the paged endpoint silently ignores `movieId`.
+    std::string path = "/api/v3/history?movieIds=" + std::to_string(radarr_movie_id) +
                        "&pageSize=" + std::to_string(page_size) +
                        "&sortKey=date&sortDirection=descending";
     std::string resp = http_get(path);

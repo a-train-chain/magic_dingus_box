@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <functional>
+#include <vector>
 
 namespace media_browser {
 
@@ -76,5 +77,18 @@ enum class DeferredBatchAction { Add, Regate, Drop, Abandon };
 DeferredBatchAction decide_deferred_batch(GateResult gate,
                                           bool full_pause_active,
                                           bool session_began_during_gate);
+
+// The Add step. Works through the batch in order and returns what is still to
+// do: a new claim (play pressed after a long pause, another film started)
+// stops Radarr mid-batch, and those items must wait for the next release, not
+// fail. `held` = stop now; `add` = false when the item got no answer and has
+// to be tried again.
+template <class Item, class Held, class Add>
+std::vector<Item> add_until_held(std::vector<Item> batch, Held&& held, Add&& add) {
+    auto it = batch.begin();
+    while (it != batch.end() && !held() && add(*it)) ++it;
+    batch.erase(batch.begin(), it);
+    return batch;
+}
 
 }  // namespace media_browser

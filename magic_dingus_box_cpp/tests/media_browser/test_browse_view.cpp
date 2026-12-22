@@ -343,3 +343,63 @@ TEST_CASE("browse view: poster title split", "[browse_view]") {
     REQUIRE(s.split != std::string::npos);
     CHECK(s.split == 8);
 }
+
+TEST_CASE("browse view: a failed chart retries by itself", "[browse_view]") {
+    using std::chrono::seconds;
+    // failed, fetching, has key, since the last attempt
+    CHECK(chart_retry_due(true, false, true, seconds(10)));
+    CHECK_FALSE(chart_retry_due(true, false, true, seconds(9)));
+    CHECK_FALSE(chart_retry_due(false, false, true, seconds(600)));  // loaded
+    CHECK_FALSE(chart_retry_due(true, true, true, seconds(600)));    // running
+    CHECK_FALSE(chart_retry_due(true, false, false, seconds(600)));  // no key
+}
+
+TEST_CASE("browse view: a library that didn't answer is asked again", "[browse_view]") {
+    using std::chrono::seconds;
+    // refresh finished, answered, configured, since the last request
+    CHECK(library_retry_due(true, false, true, seconds(5)));
+    CHECK_FALSE(library_retry_due(true, false, true, seconds(4)));
+    CHECK_FALSE(library_retry_due(true, true, true, seconds(600)));
+    CHECK_FALSE(library_retry_due(false, false, true, seconds(600)));  // first one running
+    CHECK_FALSE(library_retry_due(true, false, false, seconds(600)));  // no Sonarr here
+}
+
+TEST_CASE("browse view: refreshing a list keeps the cursor on its title",
+          "[browse_view]") {
+    std::vector<mb::TmdbSearchHit> grid(3);
+    grid[0].tmdb_id = 5; grid[1].tmdb_id = 6; grid[2].tmdb_id = 7;
+    CHECK(cursor_after_swap(grid, mb::MediaRef{mb::MediaKind::Movie, 7}, 0) == 2);
+    // Gone from the new list: same place, inside its bounds.
+    CHECK(cursor_after_swap(grid, mb::MediaRef{mb::MediaKind::Movie, 9}, 1) == 1);
+    CHECK(cursor_after_swap(grid, mb::MediaRef{mb::MediaKind::Movie, 9}, 30) == 2);
+    // A show and a movie can share an id.
+    CHECK(cursor_after_swap(grid, mb::MediaRef{mb::MediaKind::Tv, 7}, 0) == 0);
+    CHECK(cursor_after_swap(grid, std::nullopt, 2) == 2);
+    CHECK(cursor_after_swap({}, std::nullopt, 4) == 0);
+}
+
+TEST_CASE("browse view: an old list on screen says it is old", "[browse_view]") {
+    using S = BrowseGridState;
+    const char* service = "Radarr offline";
+    CHECK(std::string(browse_status_line(true, S::Grid, false, service)) ==
+          "Can't reach the movie list \xE2\x80\x94 showing the last one, trying again");
+    CHECK(std::string(browse_status_line(true, S::Grid, true, nullptr)) ==
+          "Can't reach the show list \xE2\x80\x94 showing the last one, trying again");
+    CHECK(browse_status_line(false, S::Grid, false, service) == service);
+    CHECK(browse_status_line(false, S::Grid, false, nullptr) == nullptr);
+    // LoadFailed already says it in the middle of the screen.
+    CHECK(browse_status_line(true, S::LoadFailed, false, service) == service);
+    CHECK(browse_grid_state_tone(S::LoadFailed) == MbTone::Highlight2);
+}
+
+TEST_CASE("browse view: when a library answer starts For You", "[browse_view]") {
+    // waiting, answered, grid empty, sample running, last sample failed
+    CHECK(foryou_samples_on_refresh(true, false, true, false, false));
+    CHECK(foryou_samples_on_refresh(false, true, true, false, false));
+    CHECK_FALSE(foryou_samples_on_refresh(false, true, false, false, false));
+    CHECK_FALSE(foryou_samples_on_refresh(false, true, true, true, false));
+    // Radarr down is asked again every 5 s; each "no answer" used to start
+    // another eight-seed sample, for as long as the tab was open.
+    CHECK_FALSE(foryou_samples_on_refresh(false, false, true, false, false));
+    CHECK_FALSE(foryou_samples_on_refresh(false, true, true, false, true));
+}

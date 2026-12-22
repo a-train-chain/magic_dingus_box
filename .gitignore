@@ -134,6 +134,7 @@ magic_dingus_box_cpp/services/.env
 # Private owner movie titles and device pause ownership must never be committed.
 magic_dingus_box_cpp/data/movie_library.json
 magic_dingus_box_cpp/data/movie_library.json.tmp
+magic_dingus_box_cpp/data/media_browser.db*
 magic_dingus_box_cpp/data/qbit_paused_by_kiosk
 magic_dingus_box_cpp/data/qbit_paused_by_kiosk.tmp
 magic_dingus_box_cpp/data/qbit_paused_by_kiosk.services

@@ -123,13 +123,12 @@ TEST_CASE("RadarrClient::get_releases_for_movie parses release array",
     class StubRadarr : public mb::RadarrClient {
     public:
         StubRadarr() : RadarrClient(Config{}) {}
-        // get_releases_for_movie uses http_get_long (45s timeout) because
-        // Radarr's interactive search is genuinely slow. The test verifies
-        // the long-timeout variant is invoked AND that the picker would
-        // accept enough time for a real Radarr response.
+        // Radarr answers only after its slowest indexer has: 72 s measured
+        // for one site on the owner's box (2026-12). At 45 s the picker
+        // gave up first and called it "No releases found".
         std::string http_get_long(const std::string& path, int timeout_secs) override {
             REQUIRE(path == "/api/v3/release?movieId=99");
-            REQUIRE(timeout_secs >= 30);  // must outlast Radarr's interactive search
+            REQUIRE(timeout_secs >= 90);
             return R"([
               {"guid":"magnet:?xt=urn:btih:abc","indexerId":7,"title":"R1","seeders":200,"size":2147483648},
               {"guid":"magnet:?xt=urn:btih:def","indexerId":7,"title":"R2","seeders":50,"size":943718400}
@@ -141,10 +140,94 @@ TEST_CASE("RadarrClient::get_releases_for_movie parses release array",
     };
     StubRadarr r;
     auto releases = r.get_releases_for_movie(99);
-    REQUIRE(releases.size() == 2);
-    REQUIRE(releases[0]["title"].asString() == "R1");
-    REQUIRE(releases[0]["seeders"].asInt() == 200);
-    REQUIRE(releases[1]["guid"].asString() == "magnet:?xt=urn:btih:def");
+    REQUIRE(releases.has_value());
+    REQUIRE(releases->size() == 2);
+    REQUIRE((*releases)[0]["title"].asString() == "R1");
+    REQUIRE((*releases)[0]["seeders"].asInt() == 200);
+    REQUIRE((*releases)[1]["guid"].asString() == "magnet:?xt=urn:btih:def");
+}
+
+TEST_CASE("RadarrClient::get_releases_for_movie tells no answer from none found",
+          "[radarr][grab]") {
+    class StubRadarr : public mb::RadarrClient {
+    public:
+        StubRadarr() : RadarrClient(Config{}) {}
+        std::string body;
+        std::string http_get_long(const std::string&, int) override { return body; }
+    };
+    StubRadarr r;
+    r.body = "[]";
+    REQUIRE(r.get_releases_for_movie(1).has_value());
+    CHECK(r.get_releases_for_movie(1)->empty());
+    for (const char* no_answer : {"", "<html>502</html>", R"({"message":"x"})"}) {
+        INFO(no_answer);
+        r.body = no_answer;
+        CHECK_FALSE(r.get_releases_for_movie(1).has_value());
+    }
+}
+
+namespace {
+
+// Answers the way Radarr 5.14's HistoryController does, checked against its
+// source: the paged /api/v3/history knows `movieIds` and silently IGNORES
+// anything else, `movieId` included, so a wrong filter returns everyone's
+// events; /api/v3/history/movie filters by `movieId` and returns a bare array.
+class HistoryRadarr : public mb::RadarrClient {
+public:
+    HistoryRadarr() : RadarrClient(Config{}) {}
+    std::string http_get(const std::string& path) override {
+        const std::string mine =
+            R"({"id":1,"movieId":81,"eventType":"grabbed","downloadId":"AAA1",
+                "sourceTitle":"Mine","date":"2026-12-21T10:00:00Z"},
+               {"id":2,"movieId":81,"eventType":"downloadFolderImported",
+                "downloadId":"AAA1","sourceTitle":"Mine",
+                "date":"2026-12-21T11:00:00Z"})";
+        const std::string other =
+            R"({"id":3,"movieId":73,"eventType":"grabbed","downloadId":"BBB2",
+                "sourceTitle":"Someone else's","date":"2026-12-21T12:00:00Z"})";
+        const bool by_movie = path.rfind("/api/v3/history/movie?", 0) == 0;
+        if (by_movie && path.find("movieId=81") != std::string::npos &&
+            !leak_other_movie) {
+            return "[" + mine + "]";
+        }
+        if (by_movie) return "[" + other + "," + mine + "]";
+        if (path.find("movieIds=81") != std::string::npos)
+            return R"({"records":[)" + mine + "]}";
+        return R"({"records":[)" + other + "," + mine + "]}";
+    }
+    std::string http_post(const std::string&, const std::string&) override { return ""; }
+    long http_delete(const std::string&) override { return 200; }
+    bool leak_other_movie = false;
+};
+
+}  // namespace
+
+// Confirm Remove deletes every hash this returns, WITH its data. On the
+// owner's box (2026-12-21) three removals each purged 24 torrents, 22-24 of
+// them other movies'.
+TEST_CASE("RadarrClient: a movie's download hashes never include another movie's",
+          "[radarr][history]") {
+    HistoryRadarr r;
+    const auto hashes = r.get_movie_download_hashes_checked(81);
+    REQUIRE(hashes.has_value());
+    CHECK(*hashes == std::vector<std::string>{"aaa1"});
+}
+
+TEST_CASE("RadarrClient: a history record for another movie is dropped even if "
+          "Radarr returns it", "[radarr][history]") {
+    HistoryRadarr r;
+    r.leak_other_movie = true;  // a future Radarr that ignores this filter too
+    const auto hashes = r.get_movie_download_hashes_checked(81);
+    REQUIRE(hashes.has_value());
+    CHECK(*hashes == std::vector<std::string>{"aaa1"});
+}
+
+TEST_CASE("RadarrClient::get_history asks only for the movie it was given",
+          "[radarr][history]") {
+    HistoryRadarr r;
+    const auto events = r.get_history(81);
+    REQUIRE(events.size() == 2);
+    for (const auto& e : events) CHECK(e.movie_id == 81);
 }
 
 TEST_CASE("RadarrClient::get_history parses history records",
@@ -154,7 +237,7 @@ TEST_CASE("RadarrClient::get_history parses history records",
         StubRadarr() : RadarrClient(Config{}) {}
         std::string http_get(const std::string& path) override {
             REQUIRE(path.find("/api/v3/history") == 0);
-            REQUIRE(path.find("movieId=99") != std::string::npos);
+            REQUIRE(path.find("movieIds=99") != std::string::npos);
             return R"({"records":[
               {"id":1,"movieId":99,"eventType":"grabbed",
                "sourceTitle":"Inception 2010 1080p WEB-DL x264","date":"2026-05-01T10:00:00Z"},

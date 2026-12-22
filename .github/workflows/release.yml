@@ -203,6 +203,7 @@ jobs:
             --exclude='data/media_info.json.lock' \
             --exclude='data/movie_library.json' \
             --exclude='data/movie_library.json.tmp' \
+            --exclude='data/media_browser.db*' \
             --exclude='data/qbit_paused_by_kiosk' \
             --exclude='data/qbit_paused_by_kiosk.tmp' \
             --exclude='data/qbit_paused_by_kiosk.services' \

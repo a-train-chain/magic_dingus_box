@@ -989,22 +989,37 @@ TEST_CASE("started flag: movies from the started set, TV always false",
 
 // ---- Radarr outage policy (a blip must not read as an empty library) ----
 
-TEST_CASE("library badges: an answered movie half replaces the refs wholesale",
+TEST_CASE("library badges: answered halves replace the refs wholesale",
           "[library_view]") {
     const std::unordered_set<MediaRef> prev = {movie_ref(1), MediaRef{MediaKind::Tv, 9}};
     const std::unordered_set<MediaRef> fresh = {movie_ref(2), MediaRef{MediaKind::Tv, 8}};
-    CHECK(mbu::carry_forward_movie_refs(fresh, prev, /*movie_half_ok=*/true) == fresh);
+    CHECK(mbu::carry_forward_refs(fresh, prev, /*movies_ok=*/true, /*tv_ok=*/true) == fresh);
 }
 
-TEST_CASE("library badges: a failed movie half keeps the previous MOVIE refs only",
+TEST_CASE("library badges: a half that didn't answer keeps its previous refs only",
           "[library_view]") {
-    // TV refs come from Sonarr, which answered (or not) independently —
-    // they follow this cycle; movie refs are carried forward from the last
-    // good cycle instead of vanishing for the length of the outage.
-    const std::unordered_set<MediaRef> prev = {movie_ref(1), MediaRef{MediaKind::Tv, 9}};
-    const std::unordered_set<MediaRef> fresh = {MediaRef{MediaKind::Tv, 8}};
-    const auto got = mbu::carry_forward_movie_refs(fresh, prev, /*movie_half_ok=*/false);
-    CHECK(got == std::unordered_set<MediaRef>{movie_ref(1), MediaRef{MediaKind::Tv, 8}});
+    // Each service is on its own: the one that answered is followed, the
+    // other keeps its last good badges instead of losing them for the outage.
+    const MediaRef tv8{MediaKind::Tv, 8}, tv9{MediaKind::Tv, 9};
+    const std::unordered_set<MediaRef> prev = {movie_ref(1), tv9};
+    using Set = std::unordered_set<MediaRef>;
+    CHECK(mbu::carry_forward_refs(Set{tv8}, prev, false, true) == Set{movie_ref(1), tv8});
+    CHECK(mbu::carry_forward_refs(Set{movie_ref(2)}, prev, true, false) == Set{movie_ref(2), tv9});
+    CHECK(mbu::carry_forward_refs(Set{}, prev, false, false) == prev);
+    // A partial read from the half that failed is not evidence.
+    CHECK(mbu::carry_forward_refs(Set{tv8, movie_ref(2)}, prev, true, false) ==
+          Set{movie_ref(2), tv9});
+}
+
+TEST_CASE("library: an outage says titles may be old, never that they are hidden",
+          "[library_view]") {
+    CHECK(mbu::library_offline_line(false, false) == nullptr);
+    CHECK(std::string(mbu::library_offline_line(true, false)) ==
+          "Movie service offline \xE2\x80\x94 movies may be out of date");
+    CHECK(std::string(mbu::library_offline_line(false, true)) ==
+          "TV service offline \xE2\x80\x94 shows may be out of date");
+    CHECK(std::string(mbu::library_offline_line(true, true)) ==
+          "Movie and TV services offline \xE2\x80\x94 titles may be out of date");
 }
 
 TEST_CASE("library empty-state copy never calls an outage an empty library",

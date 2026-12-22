@@ -1,5 +1,6 @@
 #include "media_browser/tmdb_client.h"
 #include "media_browser/http/http_request.h"
+#include "media_browser/saved_lists.h"
 
 #include <curl/curl.h>
 #include <json/json.h>
@@ -231,19 +232,53 @@ std::vector<TmdbSearchHit> TmdbClient::search_movie(const std::string& query) {
     return parse_search_response(body);
 }
 
-std::optional<TmdbMovieDetail> TmdbClient::get_movie(int tmdb_id) {
-    // append_to_response=credits gets cast + crew in the same HTTP round-trip,
-    // so DetailScreen can show actors and directors without a second fetch.
+std::string TmdbClient::build_movie_detail_url(const std::string& api_key,
+                                               int tmdb_id) {
+    // append_to_response gets cast + crew (actors and directors on Detail)
+    // and the per-country release dates (whether the film is out at home) in
+    // the same HTTP round-trip.
     // /movie/{id} doesn't accept include_adult; instead parse_movie_detail
     // returns nullopt when the movie's adult flag is true (defense in depth
     // — a user shouldn't be able to land on Detail for an XXX entry by
     // typing a TMDB id directly into anything we add later).
     std::ostringstream url;
-    url << kApiBase << "/movie/" << tmdb_id << "?api_key=" << api_key_
-        << "&append_to_response=credits";
-    auto body = http_get(url.str());
+    url << kApiBase << "/movie/" << tmdb_id << "?api_key=" << api_key
+        << "&append_to_response=credits,release_dates";
+    return url.str();
+}
+
+std::optional<TmdbMovieDetail> TmdbClient::get_movie(int tmdb_id) {
+    auto body = http_get(build_movie_detail_url(api_key_, tmdb_id));
     if (body.empty()) return std::nullopt;
     return parse_movie_detail(body);
+}
+
+namespace {
+const char* saved_chart_key(MediaKind kind, TmdbChart chart) {
+    const bool popular = chart == TmdbChart::Popular;
+    if (kind == MediaKind::Tv) {
+        return popular ? SavedLists::kPopularShows : SavedLists::kTopRatedShows;
+    }
+    return popular ? SavedLists::kPopularMovies : SavedLists::kTopRatedMovies;
+}
+}  // namespace
+
+TmdbList TmdbClient::fetch_chart(const std::string& url, int page,
+                                 MediaKind kind, TmdbChart chart) {
+    auto body = http_get(url);
+    if (body.empty()) return {};  // ok=false — network/HTTP failure
+    TmdbList list = kind == MediaKind::Tv ? parse_tv_list(body) : parse_list(body);
+    if (saved_lists_ != nullptr && page == 1 && list.ok && !list.hits.empty()) {
+        saved_lists_->save(saved_chart_key(kind, chart), std::move(body));
+    }
+    return list;
+}
+
+TmdbList TmdbClient::saved_chart(MediaKind kind, TmdbChart chart) const {
+    if (saved_lists_ == nullptr) return {};
+    const std::string body = saved_lists_->get(saved_chart_key(kind, chart));
+    if (body.empty()) return {};
+    return kind == MediaKind::Tv ? parse_tv_list(body) : parse_list(body);
 }
 
 TmdbList TmdbClient::get_popular(int page) {
@@ -251,9 +286,7 @@ TmdbList TmdbClient::get_popular(int page) {
     url << kApiBase << "/movie/popular?api_key=" << api_key_
         << "&include_adult=false"
         << "&page=" << page;
-    auto body = http_get(url.str());
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_list(body);
+    return fetch_chart(url.str(), page, MediaKind::Movie, TmdbChart::Popular);
 }
 
 TmdbList TmdbClient::get_now_playing(int page) {
@@ -271,9 +304,7 @@ TmdbList TmdbClient::get_top_rated(int page) {
     url << kApiBase << "/movie/top_rated?api_key=" << api_key_
         << "&include_adult=false"
         << "&page=" << page;
-    auto body = http_get(url.str());
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_list(body);
+    return fetch_chart(url.str(), page, MediaKind::Movie, TmdbChart::TopRated);
 }
 
 TmdbList TmdbClient::get_upcoming(int page) {
@@ -329,15 +360,13 @@ std::string TmdbClient::build_tv_list_url(const std::string& api_key,
 }
 
 TmdbList TmdbClient::get_tv_popular(int page) {
-    auto body = http_get(build_tv_list_url(api_key_, "/tv/popular", page));
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_tv_list(body);
+    return fetch_chart(build_tv_list_url(api_key_, "/tv/popular", page), page,
+                       MediaKind::Tv, TmdbChart::Popular);
 }
 
 TmdbList TmdbClient::get_tv_top_rated(int page) {
-    auto body = http_get(build_tv_list_url(api_key_, "/tv/top_rated", page));
-    if (body.empty()) return {};  // ok=false — network/HTTP failure
-    return parse_tv_list(body);
+    return fetch_chart(build_tv_list_url(api_key_, "/tv/top_rated", page), page,
+                       MediaKind::Tv, TmdbChart::TopRated);
 }
 
 TmdbList TmdbClient::get_tv_recommendations(int tmdb_id, int page) {
@@ -723,6 +752,26 @@ std::optional<TmdbMovieDetail> TmdbClient::parse_movie_detail(const std::string&
     d.release_date = root.get("release_date", "").asString();
     d.year = extract_year(d.release_date);
     d.original_language = root.get("original_language", "").asString();
+
+    // release_dates.results[].release_dates[]: one list per country. Type 4 is
+    // digital, 5 disc, 6 TV; 1-3 are the premiere and cinemas.
+    const auto& by_country = root["release_dates"];
+    if (by_country.isObject() && by_country["results"].isArray()) {
+        for (const auto& country : by_country["results"]) {
+            if (!country.isObject() || !country["release_dates"].isArray()) continue;
+            for (const auto& release : country["release_dates"]) {
+                if (!release.isObject()) continue;
+                const int type = release.get("type", 0).asInt();
+                if (type < 4 || type > 6) continue;
+                const std::string day =
+                    release.get("release_date", "").asString().substr(0, 10);
+                if (day.empty()) continue;
+                if (d.home_release_date.empty() || day < d.home_release_date) {
+                    d.home_release_date = day;
+                }
+            }
+        }
+    }
 
     // Genres: array of {id, name}. We only need names for display.
     const auto& genres = root["genres"];

@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "media_browser/saved_lists.h"
 #include "media_browser/sonarr/sonarr_types.h"
 
 namespace media_browser {
@@ -104,6 +105,14 @@ public:
     // for callers that genuinely do not care — do NOT use it to decide
     // "library is empty", which is the bug the Radarr equivalent had to fix.
     virtual std::optional<std::vector<Series>> get_library_checked();
+    // The newest library Sonarr gave any screen, from this run or an
+    // earlier one (saved_lists.h); never null, empty when there is none. NOT
+    // an answer: use it only where an old list is better than nothing, and
+    // say it may be old. Any thread, no I/O.
+    LastKnownList<Series>::Ptr last_known_library() const { return last_known_.get(); }
+    // Borrowed; outlives the client. Once, at startup, before any thread
+    // calls this client: it reads the saved library back.
+    void set_saved_lists(SavedLists* saved);
     virtual std::vector<Series> get_library();
     virtual std::optional<Series> get_series(int sonarr_id);
     // GET /api/v3/series?tvdbId=<id> — Sonarr filters server-side. Used to
@@ -490,6 +499,8 @@ protected:
 private:
     mutable std::mutex err_mtx_;
     std::string last_error_;  // guarded by err_mtx_
+    SavedLists* saved_lists_ = nullptr;
+    LastKnownList<Series> last_known_;
 };
 
 // RAII suppression of Sonarr's auto-redownload-on-failed, for the duration of

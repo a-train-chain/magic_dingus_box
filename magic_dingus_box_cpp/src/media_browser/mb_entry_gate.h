@@ -40,7 +40,7 @@ enum class MoviesRowState {
     NeedsModernTv,    // display mode cannot host the MB layout
     NeedsVpnConfig,   // Layer 2: WIREGUARD_PRIVATE_KEY missing
     NeedsDrive,       // movie drive not mounted
-    HiddenTunnelDown, // Layer 3: VPN unhealthy — row hidden, toast elsewhere
+    TunnelDown,       // Layer 3: VPN unhealthy — opens, says what still works
     Ready,            // actionable "Movies" row
 };
 
@@ -54,7 +54,9 @@ enum class MoviesRowState {
 //      down, so both flags trip — but "connect the drive" is the
 //      specific, actionable cause (see the comment at the original
 //      branch in settings_menu.cpp).
-//   4. Tunnel down hides the row entirely (toast is the signal).
+//   4. Tunnel down still opens. The row used to vanish, which read as "my
+//      movies are gone"; they are on the drive, and the Library lists and
+//      plays them from the last known library (saved_lists.h).
 constexpr MoviesRowState movies_row_state(bool crt_native,
                                           bool vpn_configured,
                                           bool storage_present,
@@ -63,7 +65,7 @@ constexpr MoviesRowState movies_row_state(bool crt_native,
         return MoviesRowState::NeedsModernTv;
     if (!vpn_configured)  return MoviesRowState::NeedsVpnConfig;
     if (!storage_present) return MoviesRowState::NeedsDrive;
-    if (!vpn_healthy)     return MoviesRowState::HiddenTunnelDown;
+    if (!vpn_healthy)     return MoviesRowState::TunnelDown;
     return MoviesRowState::Ready;
 }
 
@@ -76,6 +78,13 @@ inline constexpr const char* kMoviesNeedsModernTvSublabel =
     "Switch to Modern TV in Display settings";
 inline constexpr const char* kMoviesNeedsModernTvToast =
     "Movies needs the Modern TV display mode — see Display settings";
+// The TunnelDown row's second line, and the toast when the tunnel drops
+// (OWNER_GUIDE section 10 lists both).
+inline constexpr const char* kMoviesTunnelDownSublabel =
+    "VPN down: your movies still play";
+inline constexpr const char* kVpnDownToast =
+    "VPN down: downloads wait, your movies still play";
+
 // Shown when a display-mode change lands while the Media Browser is
 // open (web-admin settings restore poke, or a Display-submenu toggle
 // racing a stale top-level row) and the kiosk evicts back to the menu.

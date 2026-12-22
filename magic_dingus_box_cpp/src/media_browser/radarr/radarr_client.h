@@ -7,6 +7,7 @@
 #include <vector>
 #include <optional>
 #include <json/json.h>
+#include "media_browser/saved_lists.h"
 #include "media_browser/radarr/radarr_types.h"
 
 namespace media_browser {
@@ -66,6 +67,14 @@ public:
     // show "add movies to your library" on a full box whenever the GET
     // failed after a successful ping.
     virtual std::optional<std::vector<Movie>> get_library_checked();
+    // The newest library Radarr gave any screen, from this run or an
+    // earlier one (saved_lists.h); never null, empty when there is none. NOT
+    // an answer: use it only where an old list is better than nothing, and
+    // say it may be old. Any thread, no I/O.
+    LastKnownList<Movie>::Ptr last_known_library() const { return last_known_.get(); }
+    // Borrowed; outlives the client. Once, at startup, before any thread
+    // calls this client: it reads the saved library back.
+    void set_saved_lists(SavedLists* saved);
     virtual std::optional<Movie> get_movie(int radarr_id);
 
     // Library management
@@ -103,7 +112,9 @@ public:
     // Fetch /api/v3/release?movieId=X — the list of releases Radarr would
     // consider for an interactive search of this movie. Each entry has
     // guid, indexerId, title, seeders, size, quality, customFormatScore, etc.
-    virtual std::vector<Json::Value> get_releases_for_movie(int radarr_movie_id);
+    // nullopt = no usable answer, which is not "none found". Up to 100 s.
+    virtual std::optional<std::vector<Json::Value>>
+    get_releases_for_movie(int radarr_movie_id);
 
     // Returns the distinct downloadId values (qBit info_hash) from
     // every "grabbed" event in this movie's Radarr history. Used by
@@ -235,6 +246,8 @@ protected:
 private:
     mutable std::mutex err_mtx_;
     std::string last_error_;  // guarded by err_mtx_ — set_error()/last_error()
+    SavedLists* saved_lists_ = nullptr;
+    LastKnownList<Movie> last_known_;
 };
 
 }  // namespace media_browser

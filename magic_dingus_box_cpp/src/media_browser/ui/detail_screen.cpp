@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <spdlog/spdlog.h>
@@ -24,6 +26,7 @@
 #include "ui/renderer.h"
 #include "ui/theme.h"
 #include "ui/toast.h"
+#include "utils/time_format.h"
 
 namespace media_browser::ui {
 
@@ -142,7 +145,11 @@ void DetailScreen::enter() {
     // movie-change still triggers a fresh fetch. do_retry() and the
     // post-add path call fetch() directly, bypassing this short-circuit
     // when they explicitly want a reload.
-    const bool have_loaded_data = detail_has_loaded_data(mode_);
+    //
+    // A page drawn without TMDB (no internet at the time) does refetch: it
+    // comes up at once from the library record, so nobody waits on it.
+    const bool have_loaded_data =
+        detail_has_loaded_data(mode_) && tmdb_detail_.has_value();
     if (!needs_refresh_ && have_loaded_data) {
         spdlog::info("[DetailScreen] enter: reusing cached data for tmdb_id={}",
                      tmdb_id_);
@@ -201,10 +208,10 @@ void DetailScreen::fetch() {
     // it can't publish an InLibraryWithFile flip onto the freshly-Loading
     // new movie. Bumping the generation makes an in-flight worker bail
     // before publishing; clearing the ready flag drops any already-queued
-    // result; import_in_progress_ resets the banner sub-state.
+    // result; queue_stage_ resets the banner sub-state.
     lib_poll_gen_.fetch_add(1);
     lib_poll_ready_.store(false);
-    import_in_progress_ = false;
+    queue_stage_ = QueueStage::Unknown;
 
     if (tmdb_id_ == 0) {
         mode_ = Mode::NoTmdb;
@@ -212,7 +219,20 @@ void DetailScreen::fetch() {
         return;
     }
 
-    mode_ = Mode::Loading;
+    // A film the last known library holds opens at once, Play included, from
+    // its library record; TMDB fills in the rest when (and if) it answers.
+    // The page is not confirmed yet, so the library poll re-asks.
+    const auto last_known = radarr_.last_known_library();
+    const LibraryVerdict known =
+        decide_library_verdict(false, {}, *last_known, tmdb_id_);
+    library_answered_ = false;
+    if (known.movie != nullptr) {
+        movie_ = *known.movie;
+        mode_ = known.mode;
+        last_library_poll_at_ = std::chrono::steady_clock::now();
+    } else {
+        mode_ = Mode::Loading;
+    }
     rebuild_buttons();
     const uint64_t my_gen = tmdb_current_gen_.fetch_add(1) + 1;
     spdlog::info("[DetailScreen] fetch: tmdb_id={} (gen={})",
@@ -271,8 +291,8 @@ void DetailScreen::run_fetch(uint64_t gen, int tmdb_id,
     }
 
     // 2) Radarr library state — best-effort. If Radarr is unreachable
-    // we still render the Detail screen with TMDB metadata; only the
-    // mutating actions degrade (Add fails with a toast, etc.). CHECKED
+    // we still render the Detail screen with TMDB metadata, and
+    // decide_library_verdict settles what the page may claim. CHECKED
     // read: the verdict used to come from reading the SHARED last_error()
     // after an unchecked get_library() — a cross-thread split, since the
     // library poll and other screens' workers write that same string, so
@@ -292,7 +312,6 @@ void DetailScreen::run_fetch(uint64_t gen, int tmdb_id,
     // library reachability looked OK.
     if (r.library_ok) {
         r.profiles = radarr_.get_quality_profiles();
-        r.profiles_ok = true;
     }
     if (gen != tmdb_current_gen_.load()) {
         spdlog::info("[DetailScreen] gen={} stale after Radarr profiles; discarding",
@@ -306,37 +325,63 @@ void DetailScreen::run_fetch(uint64_t gen, int tmdb_id,
         // other reader of tmdb_pending_, and we don't want to clobber a
         // newer worker's published result.
         if (gen != tmdb_current_gen_.load()) return;
+        r.gen = gen;
         tmdb_pending_ = std::move(r);
     }
     tmdb_result_ready_.store(true);
 }
 
 void DetailScreen::apply_pending_detail() {
-    if (!tmdb_result_ready_.load()) return;
+    // Cleared BEFORE the result is taken: cleared after, it could wipe the
+    // flag of a newer result published in between and leave the page Loading.
+    if (!tmdb_result_ready_.exchange(false)) return;
     DetailFetchResult incoming;
     {
         std::lock_guard<std::mutex> lk(tmdb_result_mtx_);
-        incoming = std::move(tmdb_pending_);
+        incoming = std::exchange(tmdb_pending_, DetailFetchResult{});
     }
-    tmdb_result_ready_.store(false);
+    // Published under an older generation: the user opened film A, left
+    // before it loaded and opened B, and nothing drained A in between. It
+    // would put A's title over B's Add and Remove buttons.
+    if (incoming.gen != tmdb_current_gen_.load()) return;
 
     // Drain into live state. Order mirrors the original sync fetch so
     // the eventual rebuild_buttons() sees a consistent mode_.
-    if (!incoming.detail_ok) {
-        // TMDB itself failed — rare. Show an error with Retry.
-        mode_ = Mode::Error;
+    const bool tmdb_ok = incoming.detail_ok;
+    if (tmdb_ok) tmdb_detail_ = std::move(incoming.detail);
+
+    // The Prowlarr availability check is kicked off in there too, now that
+    // TMDB metadata is in.
+    apply_library_verdict(
+        incoming.library_ok
+            ? std::optional<std::vector<Movie>>(std::move(incoming.library))
+            : std::nullopt,
+        std::move(incoming.profiles));
+    // No TMDB: a film we have a record of keeps its page, anything else is
+    // the Error page with Retry (detail_page_mode).
+    const Mode page = detail_page_mode(
+        tmdb_ok, LibraryVerdict{mode_, movie_ ? &*movie_ : nullptr});
+    if (page != mode_) {
+        mode_ = page;
         rebuild_buttons();
-        spdlog::info("[DetailScreen] applied pending: TMDB failure");
-        return;
     }
-    tmdb_detail_ = std::move(incoming.detail);
+    spdlog::info("[DetailScreen] applied pending: mode={} title='{}'",
+                 static_cast<int>(mode_),
+                 tmdb_ok ? tmdb_detail_->title : "(TMDB didn't answer)");
+}
 
-    const Movie* found = incoming.library_ok
-        ? find_movie_by_tmdb(incoming.library, tmdb_id_)
-        : nullptr;
-
-    mode_ = mode_for_library_match(found);
-    if (found) {
+void DetailScreen::apply_library_verdict(
+        std::optional<std::vector<Movie>> library,
+        std::vector<QualityProfile> profiles) {
+    static const std::vector<Movie> kNoLibrary;
+    const auto last_known = radarr_.last_known_library();
+    const LibraryVerdict v = decide_library_verdict(
+        library.has_value(), library ? *library : kNoLibrary,
+        *last_known, tmdb_id_);
+    mode_ = v.mode;
+    movie_.reset();
+    if (v.movie != nullptr) {
+        const Movie* found = v.movie;
         movie_ = *found;
         // Backfill the watchdog with the now-known radarr id. The Add to
         // Library flow registers a watch before Radarr's POST surfaces a
@@ -346,39 +391,35 @@ void DetailScreen::apply_pending_detail() {
         if (watchdog_ && tmdb_id_ > 0 && found->radarr_id > 0) {
             watchdog_->upgrade_radarr_id(tmdb_id_, found->radarr_id);
         }
-        // Seed the quiet-poll clock so the first re-poll is ~9s out (not
-        // an immediate redundant Radarr call the same frame). Only matters
-        // for the InLibraryNoFile path — maybe_repoll_library() gates on
-        // that mode. import_in_progress_ starts clean; the first poll will
-        // set it if the queue shows an import underway.
-        last_library_poll_at_ = std::chrono::steady_clock::now();
-        import_in_progress_ = false;
+        // Poll right away: only the queue knows whether a download is already
+        // under way, and the banner can't say either way until it is read.
+        // Only matters for the InLibraryNoFile path — maybe_repoll_library()
+        // gates on that mode.
+        last_library_poll_at_ = {};
+        queue_stage_ = QueueStage::Unknown;
     }
 
-    if (incoming.profiles_ok) {
-        profiles_ = std::move(incoming.profiles);
+    library_answered_ = library.has_value();
+    // An empty list is a failed read (Radarr always has a profile), and Add
+    // needs one: keep the previous.
+    if (!profiles.empty()) profiles_ = std::move(profiles);
+
+    if (!library_answered_) {
+        spdlog::warn("[DetailScreen] library didn't answer for tmdb_id={} "
+                     "(last known list has it: {}); re-asking until it does",
+                     tmdb_id_, movie_.has_value());
     }
 
-    if (!incoming.library_ok) {
-        show_banner("Radarr service offline — adding to library may fail");
-    }
-
-    // Kick off the Prowlarr availability check now that TMDB metadata
-    // is in. We skip when the movie is already in library (the queue/
-    // library screens cover progress visibility) and when the mode is
-    // an error/loading variant (no point searching for a movie we
-    // don't have metadata for). The search runs on a separate
-    // background thread inside ProwlarrClient; render() polls its
-    // result each frame.
+    // Kick off the Prowlarr availability check, only for a film known not to
+    // be in the library (the queue/library screens cover progress for the
+    // rest). The search runs on a separate background thread inside
+    // ProwlarrClient; render() polls its result each frame.
     if (prowlarr_ && mode_ == Mode::NotInLibrary && tmdb_detail_.has_value()) {
         const auto& d = *tmdb_detail_;
         prowlarr_->search_async(d.title, d.year);
     }
 
     rebuild_buttons();
-    spdlog::info("[DetailScreen] applied pending: mode={} title='{}'",
-                 static_cast<int>(mode_),
-                 tmdb_detail_.has_value() ? tmdb_detail_->title : "");
 }
 
 // True readiness: Radarr says the movie has a file AND that file maps to
@@ -398,25 +439,28 @@ bool DetailScreen::play_ready() const {
     return std::filesystem::exists(host, ec);
 }
 
-// Called each frame from update(). Fires a quiet Radarr-only poll on a
-// ~9s cadence while the movie is in-library-without-a-file, so a download
-// that finishes + imports while the user watches Detail flips to Play
-// without a manual refresh. Gated so it never runs during Loading /
-// Error / NotInLibrary, never stacks concurrent polls, and never blocks
-// the render thread (the HTTP happens on the worker).
+// Called each frame from update(). Fires a quiet Radarr-only poll on
+// detail_poll_interval_ms's cadence: ~9 s while the movie is
+// in-library-without-a-file, so a download that finishes + imports while the
+// user watches Detail flips to Play without a manual refresh; 2 s until
+// Radarr has confirmed what the page shows (decide_detail_poll). Never
+// stacks concurrent polls, and never blocks the render thread (the HTTP
+// happens on the worker).
 void DetailScreen::maybe_repoll_library() {
-    if (mode_ != Mode::InLibraryNoFile) return;
-    if (!movie_.has_value() || movie_->radarr_id <= 0) return;
+    const DetailPoll poll = decide_detail_poll(mode_, library_answered_);
+    if (poll == DetailPoll::None) return;
+    const bool lookup = poll == DetailPoll::Library;
+    if (!lookup && (!movie_.has_value() || movie_->radarr_id <= 0)) return;
     if (lib_poll_inflight_.load()) return;
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                        now - last_library_poll_at_).count();
-    if (elapsed < kLibraryPollMs) return;
+    if (elapsed < detail_poll_interval_ms(poll)) return;
 
     last_library_poll_at_ = now;
     lib_poll_inflight_.store(true);
     const uint64_t gen = lib_poll_gen_.fetch_add(1) + 1;
-    const int radarr_id = movie_->radarr_id;
+    const int radarr_id = lookup ? 0 : movie_->radarr_id;
     // Reuse the single poll handle. The prior worker is guaranteed
     // finished — lib_poll_inflight_ was false to reach here, and a worker
     // clears inflight only on its LAST action (either the publish or a
@@ -424,12 +468,14 @@ void DetailScreen::maybe_repoll_library() {
     // instant, no render stall) before we reassign.
     if (lib_poll_worker_.joinable()) lib_poll_worker_.join();
     try {
-        lib_poll_worker_ = std::thread([this, gen, radarr_id] {
-            run_guarded("detail library poll",
-                        [&] { run_library_poll(gen, radarr_id); });
+        lib_poll_worker_ = std::thread([this, gen, radarr_id, lookup] {
+            run_guarded("detail library poll", [&] {
+                if (lookup) run_library_lookup(gen);
+                else        run_library_poll(gen, radarr_id);
+            });
         });
     } catch (const std::system_error& e) {
-        // terminate() otherwise; the 9 s cadence simply retries.
+        // terminate() otherwise; the cadence simply retries.
         spdlog::warn("[DetailScreen] library poll spawn failed: {}", e.what());
         lib_poll_inflight_.store(false, std::memory_order_release);
     }
@@ -461,18 +507,36 @@ void DetailScreen::run_library_poll(uint64_t gen, int radarr_id) {
         r.ok = true;
     }
 
-    // Best-effort import-state probe: if this movie is still in the queue
-    // with tracked_download_state importing/importPending, the file is
-    // downloaded and being copied into the library. Failure here is
-    // non-fatal — we just fall back to import_active=false (plain
-    // MONITORED banner) rather than erroring the poll.
+    // Best-effort: is a download under way, or being copied into the library?
+    // Failure here is non-fatal — the banner keeps what it last knew.
     if (r.ok && r.movie && !r.movie->has_file) {
         if (const auto queue = radarr_.get_queue_checked()) {
-            r.import_active = queue_shows_import(*queue, radarr_id);
+            r.queue = queue_stage(*queue, radarr_id);
         }
     }
     if (gen != lib_poll_gen_.load()) return;
 
+    {
+        std::lock_guard<std::mutex> lk(lib_poll_mtx_);
+        if (gen != lib_poll_gen_.load()) return;
+        lib_poll_pending_ = std::move(r);
+    }
+    lib_poll_ready_.store(true);
+}
+
+// Worker body for DetailPoll::Library: publishes only an answered read, so an
+// unanswered one just waits for the next tick. Same inflight / generation
+// rules as run_library_poll above.
+void DetailScreen::run_library_lookup(uint64_t gen) {
+    struct InflightGuard {
+        std::atomic<bool>& flag;
+        ~InflightGuard() { flag.store(false, std::memory_order_release); }
+    } inflight_guard{lib_poll_inflight_};
+    LibraryPollResult r;
+    r.library = radarr_.get_library_checked();
+    if (!r.library.has_value() || gen != lib_poll_gen_.load()) return;
+    r.profiles = radarr_.get_quality_profiles();
+    r.ok = true;
     {
         std::lock_guard<std::mutex> lk(lib_poll_mtx_);
         if (gen != lib_poll_gen_.load()) return;
@@ -497,6 +561,17 @@ void DetailScreen::apply_library_poll() {
     // flag and clears it on its own exit (success or bail). Clearing it
     // here would double-manage it and reintroduce the stuck-inflight race.
 
+    if (r.library.has_value()) {
+        // Only for a page still waiting on it: a fetch() or a remove since
+        // then has its own answer.
+        if (decide_detail_poll(mode_, library_answered_) != DetailPoll::Library)
+            return;
+        apply_library_verdict(std::move(r.library), std::move(r.profiles));
+        spdlog::info("[DetailScreen] library answered for tmdb_id={}: mode={}",
+                     tmdb_id_, static_cast<int>(mode_));
+        return;
+    }
+
     // Backstop: only apply while awaiting a file. If the user hit Retry or
     // navigated to a different movie (both set Mode::Loading via fetch),
     // this stale result must not clobber the new state.
@@ -510,15 +585,15 @@ void DetailScreen::apply_library_poll() {
         // flip to the Play state. Toast so the user knows it's ready even
         // if they glance away.
         movie_ = std::move(r.movie);
-        import_in_progress_ = false;
+        queue_stage_ = QueueStage::Unknown;
         mode_ = Mode::InLibraryWithFile;
         rebuild_buttons();
         ::ui::Toast::show("Ready to play");
         spdlog::info("[DetailScreen] library poll: file landed for radarr_id={}, "
                      "flipped to InLibraryWithFile", movie_->radarr_id);
     } else {
-        // Still no file — refresh the importing sub-state for the banner.
-        import_in_progress_ = r.import_active;
+        // Still no file — refresh the banner's sub-state.
+        if (r.queue != QueueStage::Unknown) queue_stage_ = r.queue;
     }
 }
 
@@ -569,7 +644,7 @@ uint64_t DetailScreen::redraw_signature() const {
         sig.add(static_cast<uint64_t>(movie_->has_file));
         sig.add(static_cast<uint64_t>(movie_->file_size_bytes));
     }
-    sig.add(static_cast<uint64_t>(import_in_progress_));
+    sig.add(static_cast<uint64_t>(queue_stage_));
     sig.add(static_cast<uint64_t>(remove_pending_));
     sig.add(static_cast<uint64_t>(needs_refresh_));
     sig.add(banner_);
@@ -705,7 +780,8 @@ int DetailScreen::pick_quality_profile_id() const {
 Screen DetailScreen::do_add_to_library() {
     int qp = pick_quality_profile_id();
     if (qp == 0) {
-        show_banner("No quality profile available");
+        // Radarr hasn't answered yet; its profiles come with the first read.
+        show_banner(add_not_ready_message());
         return Screen::Detail;
     }
 
@@ -752,9 +828,15 @@ Screen DetailScreen::do_add_to_library() {
             // flags below must publish on that path too or the Add button
             // stays inert ("Adding…") for the rest of the session.
             bool ok = false;
-            run_guarded("detail add",
-                        [&] { ok = radarr_.add_movie(tmdb_id, qp, /*monitor=*/true); });
+            std::string error;
+            run_guarded("detail add", [&] {
+                ok = radarr_.add_movie(tmdb_id, qp, /*monitor=*/true);
+                if (!ok) error = radarr_.last_error_on_this_thread();
+            });
+            if (!ok) spdlog::warn("[detail] add tmdb={} failed: {}", tmdb_id, error);
             add_ok_ = ok;
+            add_owned_ = !ok && add_refused_as_owned(error);
+            add_error_ = std::move(error);
             add_done_.store(true, std::memory_order_release);
             add_in_flight_.store(false, std::memory_order_release);
         });
@@ -769,25 +851,40 @@ Screen DetailScreen::drain_add_result() {
     if (!add_done_.exchange(false, std::memory_order_acq_rel)) {
         return Screen::Detail;
     }
-    const AddDrain drain = decide_add_drain(add_ok_, tmdb_id_, add_tmdb_id_);
+    const AddDrain drain =
+        decide_add_drain(add_ok_, add_owned_, tmdb_id_, add_tmdb_id_);
+    if (drain == AddDrain::AlreadyOwned) {
+        ::ui::Toast::show("Already in your library");
+        // The page was out of date (added from a phone, say). Re-read the
+        // library in place: Radarr just answered, so Play / Search Again
+        // appears within a frame or two, with no "Loading" flash.
+        if (tmdb_id_ == add_tmdb_id_ && mode_ == Mode::NotInLibrary) {
+            banner_.clear();
+            mode_ = Mode::LibraryUnknown;
+            last_library_poll_at_ = {};
+            rebuild_buttons();
+        }
+        return Screen::Detail;
+    }
     if (drain == AddDrain::Failed) {
         // Keep the in-screen banner and also surface a top-level toast so
         // the failure is visible outside the action button row context.
-        show_banner("Add failed — see Radarr logs");
-        ::ui::Toast::show("Add failed — see Radarr logs");
+        const std::string why = add_failed_message(add_error_);
+        show_banner(why);
+        ::ui::Toast::show(why);
         return Screen::Detail;
     }
     // The user may have opened a different movie while the POST ran —
     // don't register a watch or navigate over the new record.
     if (drain == AddDrain::OtherMovie) {
-        ::ui::Toast::show("Added to library — downloading");
+        ::ui::Toast::show(added_toast(false));
         return Screen::Detail;
     }
     // Success: pop a toast confirming the action, refresh the library
     // cache (so Detail shows the new record if the user comes back), and
-    // jump to the Queue screen so they see the download start populating
-    // in real time.
-    ::ui::Toast::show("Added to library — downloading");
+    // jump to the Queue screen, which shows the search running and then the
+    // download, if one turns up.
+    ::ui::Toast::show(added_toast(film_not_out_at_home()));
     // Register a stall watch so DownloadWatchdog can later surface a
     // "Pick another release" prompt if Radarr's auto-pick fails or
     // the chosen torrent never gets peers. No-op if main.cpp hasn't
@@ -811,6 +908,12 @@ Screen DetailScreen::drain_add_result() {
     }
     fetch();
     return Screen::Queue;
+}
+
+bool DetailScreen::film_not_out_at_home() const {
+    return tmdb_detail_.has_value() &&
+           not_out_at_home(*tmdb_detail_,
+                           utils::iso8601_utc(std::time(nullptr)).substr(0, 10));
 }
 
 Screen DetailScreen::do_search_again() {
@@ -887,6 +990,7 @@ Screen DetailScreen::do_remove_confirm() {
     if (remove_worker_.joinable()) remove_worker_.join();  // finished run
     const int radarr_id = movie_->radarr_id;
     remove_radarr_id_ = radarr_id;
+    remove_tmdb_id_ = tmdb_id_;
     remove_in_flight_.store(true, std::memory_order_release);
     show_banner("Removing…");
     try {
@@ -904,9 +1008,8 @@ Screen DetailScreen::drain_remove_result() {
     if (!remove_done_.exchange(false, std::memory_order_acq_rel)) {
         return Screen::Detail;
     }
-    const RemoveDrain drain = decide_remove_drain(
-        remove_ok_, movie_.has_value(),
-        movie_.has_value() ? movie_->radarr_id : 0, remove_radarr_id_);
+    const RemoveDrain drain =
+        decide_remove_drain(remove_ok_, tmdb_id_, remove_tmdb_id_);
     if (drain == RemoveDrain::Failed) {
         show_banner(remove_error_);
         rebuild_buttons();
@@ -924,7 +1027,7 @@ Screen DetailScreen::drain_remove_result() {
     movie_.reset();
     needs_refresh_ = true;
     mode_          = Mode::NotInLibrary;
-    import_in_progress_ = false;
+    queue_stage_ = QueueStage::Unknown;
     lib_poll_gen_.fetch_add(1);
     lib_poll_ready_.store(false);
     rebuild_buttons();
@@ -996,7 +1099,15 @@ DetailScreen::PlayTarget DetailScreen::get_play_target() const {
             pt.director = d.directors[0];
         }
     } else {
-        pt.tmdb_id = tmdb_id_;  // at least carry the id for the prefetch
+        // Play pressed before TMDB answered, or without the internet: the
+        // library record knows everything but the cast.
+        const Movie& m = *movie_;
+        pt.tmdb_id     = tmdb_id_;
+        pt.year        = m.year;
+        pt.runtime_min = m.runtime_minutes;
+        pt.synopsis    = m.overview;
+        pt.poster_url  = m.poster_url;
+        pt.genres      = join_genres(m.genres, 3);
     }
 
     // Watch-state handoff (Task 4). Identity is ALWAYS engaged for a
@@ -1259,12 +1370,10 @@ void DetailScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
 
     // AVAILABILITY readout — shown only on the Add path. Tells the user
     // up front whether sources exist before they spend a slot in their
-    // library on something with no seeders. Three visual states:
-    //   - Searching:    explains the background check and that Add remains
-    //                   immediately available (italic feel via dim)
-    //   - No sources:   red "No sources found" + sub-line explaining
-    //                   Radarr will keep watching once added.
-    //   - Sources:      green "X seeders available across N releases"
+    // library on something with no seeders. Dim while checking; red when the
+    // film isn't out at home (anything found is fake), nothing playable or
+    // shared was found, or the check failed; green with the seeder counts
+    // otherwise.
     // We never show this for in-library movies (the awaiting-release
     // banner below covers that case) or while loading TMDB metadata.
     if (mode_ == Mode::NotInLibrary && prowlarr_) {
@@ -1276,16 +1385,14 @@ void DetailScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
 
         std::string label = "AVAILABILITY";
         // Body, tone and alpha per Prowlarr state are availability_view's;
-        // the error string is peeked only for Failed, the summary only for
-        // Ready.
+        // the summary is peeked only for Ready.
         const ProwlarrClient::State pstate = prowlarr_->state();
         const AvailabilityView av = availability_view(
             pstate,
-            pstate == ProwlarrClient::State::Failed ? prowlarr_->peek_error()
-                                                    : std::string(),
             pstate == ProwlarrClient::State::Ready
                 ? prowlarr_->peek_result()
-                : std::optional<ReleaseSummary>());
+                : std::optional<ReleaseSummary>(),
+            film_not_out_at_home());
         const std::string& body = av.body;
         const ::ui::Color& border_col = tone_color(th, av.tone);
         const ::ui::Color& text_col = border_col;
@@ -1333,14 +1440,15 @@ void DetailScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
     // the user the system is working in the background and they don't
     // need to do anything — Radarr re-checks every ~30 minutes and will
     // auto-download when seeders appear.
-    if (mode_ == Mode::InLibraryNoFile) {
+    // LibraryUnknown shares the slot: "checking your library".
+    if (mode_ == Mode::InLibraryNoFile || mode_ == Mode::LibraryUnknown) {
         int sz = th.font_small_size;
         int baseline = r.mb_text_baseline(sz);
         cursor_y += 12.0f;
         const float banner_h = static_cast<float>(sz)
                              + 2.0f * ::ui::overlay::kBannerPadY;
-        // Three sub-states share this slot:
-        //   import_in_progress_ : the download FINISHED and Radarr is
+        // The states sharing this slot (awaiting_file_banner):
+        //   importing : the download FINISHED and Radarr is
         //     copying the file into the library right now — ready in
         //     seconds. Green (highlight1) so it reads as imminent success.
         //   pre-release (Radarr status tba/announced/inCinemas) : no home
@@ -1348,15 +1456,20 @@ void DetailScreen::render(::ui::Renderer& r, int screen_w, int screen_h) {
         //     is a scam upload. Red/orange warning so the user doesn't
         //     chase fake grabs (observed live: "The Odyssey 2026" fakes
         //     the day after theatrical premiere).
-        //   else (plain monitored) : no release grabbed yet; Radarr is
-        //     still watching indexers. Dim steel-blue, informational.
+        //   found : a download is in the queue. Green.
+        //   else : no release grabbed yet; Radarr is still watching
+        //     indexers. Dim steel-blue, informational.
         // The quiet library poll (maybe_repoll_library) drives the flip
         // and, when the file lands, transitions the whole screen to
         // InLibraryWithFile so Play appears — this banner is only the
         // interim signal.
         const bool prerelease =
             movie_.has_value() && likely_prerelease_fakes_only(*movie_);
-        const BannerView bv = awaiting_file_banner(import_in_progress_, prerelease);
+        const BannerView bv =
+            mode_ == Mode::LibraryUnknown
+                ? library_unknown_banner(!vpn_healthy_provider_ ||
+                                         vpn_healthy_provider_())
+                : awaiting_file_banner(queue_stage_, prerelease);
         const ::ui::Color& state_col = tone_color(th, bv.tone);
         const std::string& txt = bv.text;
         r.mb_stroke_rect(col_x, cursor_y, col_w, banner_h,
