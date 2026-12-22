@@ -76,7 +76,8 @@ void VpnHealthMonitor::run() {
         // to come up after the session ends. Real tunnel failures are
         // detected once the grace expires.
         const bool session_active =
-            state_.video_active.load() || state_.is_loading_game.load();
+            state_.video_active.load() || state_.is_loading_game.load() ||
+            state_.movie_channel_quiet_active.load();
         if (session_active) {
             consecutive_failures_.store(0);
             grace_until_ =

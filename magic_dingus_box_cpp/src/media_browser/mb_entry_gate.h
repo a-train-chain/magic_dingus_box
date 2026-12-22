@@ -22,8 +22,33 @@
 // movie_drive.h / library_view.h).
 
 #include "utils/config.h"
+#include <algorithm>
+#include <chrono>
+#include <string>
 
 namespace media_browser {
+
+// Observed container cold starts typically take 10–40 seconds. After that
+// window only the time until Browse opens is known.
+inline constexpr std::chrono::seconds kMoviesStartupLimit{90};
+inline std::string movies_startup_estimate(std::chrono::seconds elapsed) {
+    const auto seconds = elapsed.count();
+    if (seconds < 10)
+        return "About " + std::to_string(10 - seconds) + "–" + std::to_string(40 - seconds) + " seconds left";
+    if (seconds < 40)
+        return "Usually within " + std::to_string(40 - seconds) + "s";
+    return "Taking longer than usual. Browse opens in " +
+        std::to_string(std::max(std::chrono::seconds::zero(), kMoviesStartupLimit - elapsed).count()) + "s";
+}
+
+
+// When the "Starting up" screen gives way to Browse. With the VPN known to be
+// down nothing is starting, so there is nothing to wait for: the screens open
+// on the last known lists (saved_lists.h).
+constexpr bool movies_startup_done(bool ready, bool browse_now, bool timed_out,
+                                   bool vpn_healthy) {
+    return ready || browse_now || timed_out || !vpn_healthy;
+}
 
 // True when the display mode's logical canvas can host the Media
 // Browser's fixed 1280x720 layout.

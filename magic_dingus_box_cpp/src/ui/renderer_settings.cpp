@@ -21,7 +21,7 @@
 #include "pairing_screen_renderer.h"
 #include "virtual_keyboard.h" // Added for virtual keyboard rendering
 #include "qrcodegen.hpp" // QR code generation
-#include "text_utf8.h"
+#include "text_fit.h"
 #include "../app/app_state.h"
 #include "../app/playlist_loader.h"
 #include "../app/settings_persistence.h" // For getting config if needed
@@ -46,6 +46,17 @@
 #include <algorithm> // Added for std::min/max
 
 namespace ui {
+namespace {
+
+// Keep an ordinary long label whole by tightening its type a little. Only
+// user-supplied names wider than the panel at the minimum size need an ellipsis.
+std::string panel_label(FontManager& font, const std::string& text, int max_width, int& size) {
+    const int minimum = std::min(size, 14);
+    while (size > minimum && font.get_text_width(text, size) > max_width) --size;
+    return fit_to_width(text, max_width, [&](const std::string& s) { return font.get_text_width(s, size); });
+}
+
+}  // namespace
 
 void Renderer::render_settings_menu(ui::SettingsMenuManager* menu, const std::vector<app::Playlist>& game_playlists, bool video_active, bool ui_visible_when_playing) {
     (void)ui_visible_when_playing; // Suppress unused parameter warning
@@ -98,13 +109,18 @@ void Renderer::render_settings_menu(ui::SettingsMenuManager* menu, const std::ve
     }
     
     // Header (the words live in SettingsMenuManager, unit-tested on the Mac)
-    const std::string header_text = menu->submenu_title();
+    std::string header_text = menu->submenu_title();
     
-    int header_width = title_font_manager_->get_text_width(header_text, theme_->font_heading_size);
+    const float rim_padding = menu_edge_padding();
+    const int row_width = static_cast<int>(menu_width - 35.0f - std::max(12.0f, rim_padding));
+    int heading_size = theme_->font_heading_size;
+    header_text = panel_label(*title_font_manager_, header_text,
+                              static_cast<int>(menu_width - 2 * std::max(12.0f, rim_padding)), heading_size);
+    int header_width = title_font_manager_->get_text_width(header_text, heading_size);
     float header_x = menu_x + (static_cast<float>(menu_width) - header_width) / 2.0f;
-    int header_baseline_offset = title_font_manager_->get_baseline_at_size(theme_->font_heading_size);
-    float header_baseline = 8.0f + header_baseline_offset;
-    draw_text(header_text, header_x, header_baseline, theme_->font_heading_size, section_color, true, text_alpha);
+    int header_baseline_offset = title_font_manager_->get_baseline_at_size(heading_size);
+    float header_baseline = std::max(8.0f, rim_padding) + header_baseline_offset;
+    draw_text(header_text, header_x, header_baseline, heading_size, section_color, true, text_alpha);
     
     // Underline - position below the text with enough space for descenders (like 'g', 'y', 'p')
     // Match the spacing used in render_title and render_playlist_list (10.0f instead of 4.0f)
@@ -135,7 +151,7 @@ void Renderer::render_settings_menu(ui::SettingsMenuManager* menu, const std::ve
     // With this value, Modern TV (720) fits 10 rows — enough to show
     // every item in the Display submenu (Mode + Bezel + 7 CRT effects
     // + Back) without scrolling. CRT (480) stays floored at 7.
-    const float settings_bottom_reserve = 30.0f;
+    const float settings_bottom_reserve = std::max(30.0f, rim_padding);
     const float settings_available_h =
         static_cast<float>(height_) - start_y - settings_bottom_reserve;
     int max_visible = std::max(
@@ -206,14 +222,22 @@ void Renderer::render_settings_menu(ui::SettingsMenuManager* menu, const std::ve
         int font_size = is_selected ? theme_->font_medium_size : theme_->font_small_size;
         ui::Color text_color = is_selected ? section_color : theme_->fg;
         float text_x = menu_x + 35.0f;
+        const std::string label = panel_label(*body_font_manager_, item.label, row_width, font_size);
         int item_baseline_offset = body_font_manager_->get_baseline_at_size(font_size);
         float item_baseline = y + item_baseline_offset;
-        draw_text(item.label, text_x, item_baseline, font_size, text_color, false, text_alpha);
+        draw_text(label, text_x, item_baseline, font_size, text_color, false, text_alpha);
         
         // Sublabel
         if (!item.sublabel.empty()) {
             float sublabel_baseline = item_baseline + font_size + 4.0f;
-            draw_text(item.sublabel, text_x, sublabel_baseline, theme_->font_small_size, theme_->dim, false, text_alpha);
+            const int sub_size = theme_->font_small_size;
+            const auto lines = wrap_to_lines(item.sublabel, row_width, 2, [&](const std::string& s) {
+                return body_font_manager_->get_text_width(s, sub_size);
+            });
+            for (const auto& line : lines) {
+                draw_text(line, text_x, sublabel_baseline, sub_size, theme_->dim, false, text_alpha);
+                sublabel_baseline += sub_size + 2.0f;
+            }
         }
     }
     // Footer hint removed - interface is self-explanatory
@@ -454,11 +478,16 @@ void Renderer::render_game_browser(ui::SettingsMenuManager* menu, const std::vec
         }
     }
 
-    int header_width = title_font_manager_->get_text_width(header_text, theme_->font_heading_size);
+    const float rim_padding = menu_edge_padding();
+    const int row_width = static_cast<int>(menu_width - 35.0f - std::max(12.0f, rim_padding));
+    int heading_size = theme_->font_heading_size;
+    header_text = panel_label(*title_font_manager_, header_text,
+                              static_cast<int>(menu_width - 2 * std::max(12.0f, rim_padding)), heading_size);
+    int header_width = title_font_manager_->get_text_width(header_text, heading_size);
     float header_x = menu_x + (static_cast<float>(menu_width) - header_width) / 2.0f;
-    int header_baseline_offset = title_font_manager_->get_baseline_at_size(theme_->font_heading_size);
-    float header_baseline = 8.0f + header_baseline_offset;
-    draw_text(header_text, header_x, header_baseline, theme_->font_heading_size, section_color, true, text_alpha);
+    int header_baseline_offset = title_font_manager_->get_baseline_at_size(heading_size);
+    float header_baseline = std::max(8.0f, rim_padding) + header_baseline_offset;
+    draw_text(header_text, header_x, header_baseline, heading_size, section_color, true, text_alpha);
 
     // Underline
     float underline_y = header_baseline + 10.0f;
@@ -622,7 +651,7 @@ void Renderer::render_game_browser(ui::SettingsMenuManager* menu, const std::vec
             // --- Game list (tighter spacing, no subtitle) ---
             int item_height = 30;
             float start_y = content_start_y + thumbnail_area_height;
-            float available_height = static_cast<float>(height_) - start_y - 10.0f;
+            float available_height = static_cast<float>(height_) - start_y - std::max(10.0f, rim_padding);
             int max_visible = std::max(3, static_cast<int>(available_height / item_height));
 
             int total_items = static_cast<int>(playlist.items.size()) + 1; // +1 for Back
@@ -687,7 +716,8 @@ void Renderer::render_game_browser(ui::SettingsMenuManager* menu, const std::vec
                 float item_baseline = y + (item_height - font_size) / 2.0f + item_baseline_offset;
 
                 if (idx < static_cast<int>(playlist.items.size())) {
-                    draw_text(playlist.items[idx].title, text_x, item_baseline, font_size, text_color, false, text_alpha);
+                    const auto title = panel_label(*body_font_manager_, playlist.items[idx].title, row_width, font_size);
+                    draw_text(title, text_x, item_baseline, font_size, text_color, false, text_alpha);
                 } else {
                     draw_text("Back", text_x, item_baseline, font_size, text_color, false, text_alpha);
                 }
@@ -778,7 +808,8 @@ void Renderer::render_game_browser(ui::SettingsMenuManager* menu, const std::vec
             float item_baseline = y + item_baseline_offset;
 
             if (idx < static_cast<int>(game_playlists.size())) {
-                draw_text(game_playlists[idx].title, text_x, item_baseline, font_size, text_color, false, text_alpha);
+                const auto title = panel_label(*body_font_manager_, game_playlists[idx].title, row_width, font_size);
+                draw_text(title, text_x, item_baseline, font_size, text_color, false, text_alpha);
 
                 // Game count as sublabel
                 std::string count_text = std::to_string(game_playlists[idx].items.size()) + " games";

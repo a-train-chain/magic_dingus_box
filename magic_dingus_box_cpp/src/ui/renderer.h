@@ -434,6 +434,9 @@ private:
     uint32_t height_;
     uint32_t original_width_;   // Store original screen dimensions for reset
     uint32_t original_height_;
+    // Pillarboxed menus need title-safe space inside the rounded CRT glass.
+    // This is measured on the logical UI canvas, independently of HDMI resolution.
+    float menu_edge_padding() const { return width_ < original_width_ ? height_ * 0.045f : 0.0f; }
     float ui_alpha_;
     
     std::unique_ptr<Theme> theme_;

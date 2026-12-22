@@ -6,10 +6,10 @@
       "file": "mdb_1974.png",
       "description": "1970s walnut cabinet with woven speaker cloth and brass tuning dials",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -19,10 +19,10 @@
       "file": "mdb_1986.png",
       "description": "80s stereo TV with ivory keys, colorful zigzags and a glowing graphic equalizer",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -32,10 +32,10 @@
       "file": "mdb_kv19.png",
       "description": "Charcoal broadcast monitor with a perforated grille and amber channel display",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -45,10 +45,10 @@
       "file": "mdb_seafoam.png",
       "description": "1958 seafoam enamel kitchen television",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -58,10 +58,10 @@
       "file": "mdb_rally.png",
       "description": "1977 orange portable TV with a thumbwheel tuner",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -71,10 +71,10 @@
       "file": "mdb_rental.png",
       "description": "1992 gray TV/VCR combo with a VHS deck",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     },
@@ -84,10 +84,10 @@
       "file": "mdb_clear_ice.png",
       "description": "1999 translucent blueberry TV with visible electronics",
       "opening": {
-        "x": 276,
-        "y": 27,
-        "w": 1368,
-        "h": 1026
+        "x": 256,
+        "y": 12,
+        "w": 1408,
+        "h": 1056
       },
       "solid_rim": true
     }

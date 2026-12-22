@@ -195,17 +195,26 @@ TEST_CASE("every shipped bezel declares the opening its image shows through",
         unsigned char* rgba =
             stbi_load((kBezelDir / b.file).string().c_str(), &w, &h, &channels, 4);
         REQUIRE(rgba != nullptr);
-        // At the 95% picture edge the contact shadow has alpha 33. The
-        // rounded corners may darken to 65, but even a caption touching
-        // the very corner should retain at least 74% of its brightness.
-        const Box m = transparent_box(rgba, w, h, b.solid_rim ? 35 : 16);
+        const Box m = transparent_box(rgba, w, h, b.solid_rim ? 255 : 16);
         if (b.solid_rim) {
             REQUIRE(w == 1920);
             REQUIRE(h == 1080);
-            CHECK(b.opening_x == 276);
-            CHECK(b.opening_y == 27);
-            CHECK(b.opening_w == 1368);
-            CHECK(b.opening_h == 1026);
+            // The centered 4:3 viewport must reach the entire feathered opening.
+            // Seven pixels of vertical bleed cover the curved sides without stretching.
+            CHECK(b.opening_w * 3 == b.opening_h * 4);
+            CHECK(2 * b.opening_x + b.opening_w == w);
+            CHECK(2 * b.opening_y + b.opening_h == h);
+            CHECK(b.opening_x == m.x);
+            CHECK(b.opening_w == m.w);
+            CHECK(m.y - b.opening_y == 7);
+            CHECK(b.opening_h - m.h == 14);
+            // At mid-height the last opaque pixel on each side is the cabinet
+            // lip. A fully black run here leaves a visible stripe over bright video.
+            for (int x : {m.x - 1, m.x + m.w}) {
+                const auto* lip = rgba + (static_cast<size_t>(h / 2) * w + x) * 4;
+                CHECK(lip[3] == 255);
+                CHECK(*std::max_element(lip, lip + 3) >= 16);
+            }
             unsigned max_picture_alpha = 0;
             unsigned min_cabinet_alpha = 255;
             for (int y = 0; y < h; ++y) {
@@ -213,7 +222,7 @@ TEST_CASE("every shipped bezel declares the opening its image shows through",
                     const unsigned a = rgba[(static_cast<size_t>(y) * w + x) * 4 + 3];
                     if (x >= 276 && x < 1644 && y >= 27 && y < 1053) {
                         max_picture_alpha = std::max(max_picture_alpha, a);
-                    } else if (x < 268 || x >= 1652 || y < 19 || y >= 1061) {
+                    } else if (x < 256 || x >= 1664 || y < 19 || y >= 1061) {
                         min_cabinet_alpha = std::min(min_cabinet_alpha, a);
                     }
                 }
@@ -229,6 +238,7 @@ TEST_CASE("every shipped bezel declares the opening its image shows through",
         CHECK(h == app::kBezelImageHeight);
         CHECK(m.w > 0);
         CHECK(b.has_opening);
+        if (b.solid_rim) continue;
         // Each edge within 2 px of the measured window.
         CHECK(std::abs(b.opening_x - m.x) <= 2);
         CHECK(std::abs(b.opening_y - m.y) <= 2);

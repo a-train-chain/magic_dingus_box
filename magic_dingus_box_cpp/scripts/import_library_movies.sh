@@ -20,16 +20,9 @@ source "${ENV_FILE}"
 
 : "${RADARR_API_KEY:?RADARR_API_KEY missing from ${ENV_FILE}}"
 
-# Wait for Radarr (mount-triggered runs can race the stack at boot).
-for _ in $(seq 1 30); do
-    if curl -s -o /dev/null --max-time 3 "http://localhost:7878/ping"; then
-        break
-    fi
-    sleep 5
-done
-
 python3 - "${RADARR_API_KEY}" <<'PYEOF'
-import json, sys, time, urllib.parse, urllib.request
+import json, sys, time, urllib.error, urllib.parse, urllib.request
+from http.client import IncompleteRead
 
 api_key = sys.argv[1]
 BASE = "http://localhost:7878/api/v3"
@@ -42,7 +35,21 @@ def http(method, path, body=None):
         raw = r.read()
         return json.loads(raw) if raw else None
 
-roots = http("GET", "/rootfolder")
+# Wait for the authenticated API itself. The ping endpoint can answer while
+# the API is still restarting during a drive mount. Only retry this read.
+deadline = time.monotonic() + 150
+while True:
+    try:
+        roots = http("GET", "/rootfolder")
+        break
+    except urllib.error.HTTPError as error:
+        if error.code not in (502, 503, 504):
+            raise
+    except (urllib.error.URLError, ConnectionError, TimeoutError, IncompleteRead):
+        pass
+    if time.monotonic() >= deadline:
+        sys.exit("Radarr movie API did not become ready during drive import")
+    time.sleep(5)
 if not roots:
     print("no Radarr root folder configured — run setup_services.sh first")
     sys.exit(1)

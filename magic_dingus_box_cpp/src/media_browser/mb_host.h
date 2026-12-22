@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <optional>
 #include <vector>
 
@@ -142,6 +143,19 @@ private:
     void exit_media_browser(std::vector<platform::InputEvent>& input_events);
     void transition_to(media_browser::ui::Screen next, int fb_w, int fb_h);
 
+    void update_movies_startup(bool browse_now);
+    void draw_movies_startup(int width, int height);
+    using Clock = std::chrono::steady_clock;
+    RadarrClient& radarr_;
+    SonarrClient& sonarr_;
+    bool sonarr_configured_;
+    app::MovieQuietMode& quiet_mode_;
+    std::optional<Clock::time_point> startup_since_;
+    Clock::time_point next_startup_probe_{};
+    struct StartupReadiness { bool movies; bool tv; };
+    StartupReadiness readiness_{};
+    std::future<StartupReadiness> startup_probe_;
+    bool discard_startup_probe_ = false;
     app::AppState& state_;
     library::WatchStore& watch_store_;
     ::ui::Renderer& ui_renderer_;

@@ -226,3 +226,19 @@ TEST_CASE("VpnHealthMonitor resumes real failure detection after the grace",
     REQUIRE(state.media_browser_vpn_healthy == false);
     monitor.stop();
 }
+
+TEST_CASE("movie-channel grace keeps Movies available while its services are intentionally stopped",
+          "[vpn_health_monitor]") {
+    using namespace std::chrono_literals;
+    app::AppState state;
+    state.movie_channel_quiet_active = true;
+    std::atomic<int> calls{0};
+    media_browser::VpnHealthMonitor monitor(state, [&] { ++calls; return true; }, 5ms, 20ms);
+    monitor.start();
+    std::this_thread::sleep_for(35ms);
+    CHECK(calls.load() == 0);
+    state.movie_channel_quiet_active = false;
+    for (int i = 0; i < 100 && !calls.load(); ++i) std::this_thread::sleep_for(5ms);
+    monitor.stop();
+    CHECK(calls.load() > 0);
+}

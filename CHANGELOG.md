@@ -137,6 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a copy that brings nothing is swapped after about 45 minutes, and one
   stuck part-way after about 3 hours if another copy exists. Time spent
   paused for a movie, switched off, or with the VPN down doesn't count.
+- **Menus stay inside the TV border.** Titles and long names no longer run
+  under the rounded rim or off the edge; they are fitted or shortened.
+- **Movies says when its services are starting.** After a game or a movie
+  they need up to half a minute, and the screen now shows that with a
+  countdown instead of an empty page.
 - **TorrentDownload is no longer picked automatically.** Barely half of
   what it offered ever arrived, because its sharer counts are often made
   up. It is still listed in "Pick a source". New boxes get this at setup;

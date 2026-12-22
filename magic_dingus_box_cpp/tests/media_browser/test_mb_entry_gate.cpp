@@ -92,6 +92,18 @@ TEST_CASE("Modern TV keeps the shipped precedence: VPN config, then drive, "
             "VPN down: downloads wait, your movies still play");
 }
 
+TEST_CASE("Movies waits for its services only while they can be starting",
+          "[media_browser][gate]") {
+    using media_browser::movies_startup_done;
+    // ready, browse pressed, timed out, vpn healthy
+    REQUIRE_FALSE(movies_startup_done(false, false, false, true));
+    REQUIRE(movies_startup_done(true, false, false, true));
+    REQUIRE(movies_startup_done(false, true, false, true));
+    REQUIRE(movies_startup_done(false, false, true, true));
+    // Nothing is coming while the VPN is down, and the saved lists are there.
+    REQUIRE(movies_startup_done(false, false, false, false));
+}
+
 TEST_CASE("blocked-display row label matches OWNER_GUIDE section 10",
           "[media_browser][gate]") {
     // The exact string the owner reads on the TV, documented in
@@ -103,4 +115,14 @@ TEST_CASE("blocked-display row label matches OWNER_GUIDE section 10",
     REQUIRE_FALSE(std::string(media_browser::kMoviesNeedsModernTvToast).empty());
     REQUIRE_FALSE(
         std::string(media_browser::kMoviesClosedByDisplaySwitchToast).empty());
+}
+
+TEST_CASE("Movies startup gives an estimate and a bounded fallback", "[mb_entry_gate]") {
+    using namespace std::chrono_literals;
+    using media_browser::movies_startup_estimate;
+    CHECK(movies_startup_estimate(0s) == "About 10–40 seconds left");
+    CHECK(movies_startup_estimate(12s) == "Usually within 28s");
+    CHECK(movies_startup_estimate(20s) == "Usually within 20s");
+    CHECK(movies_startup_estimate(40s).find("Browse opens in 50s") != std::string::npos);
+    CHECK(movies_startup_estimate(91s).find("Browse opens in 0s") != std::string::npos);
 }

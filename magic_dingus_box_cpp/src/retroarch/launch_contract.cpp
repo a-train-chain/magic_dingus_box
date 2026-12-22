@@ -305,7 +305,7 @@ void write_video_config(std::ostream& out, const LaunchOptions& options) {
         // dead config. Names verified against the shipped binary's own
         // setting table.
         //
-        // x/y are an OFFSET FROM CENTRE, not absolute screen coordinates.
+        // Vulkan x/y and GL x are offsets from centre.
         // Proved on hardware: a 1415x1059 viewport with x=0,y=0 lands dead
         // centre in the bezel opening (symmetric vignette, no side panels in
         // frame), while x=251 — the opening's absolute left edge — pushed the
@@ -321,7 +321,12 @@ void write_video_config(std::ostream& out, const LaunchOptions& options) {
                                       4.0 / 3.0, *options.bezel_picture, false).viewport;
         }
         out << "custom_viewport_x = \"" << vp.x - (1920 - vp.w) / 2 << "\"\n";
-        out << "custom_viewport_y = \"" << vp.y - (1080 - vp.h) / 2 << "\"\n";
+        // RetroArch 1.20's GL driver flips top-origin Y and then adds
+        // (screen height - picture height) * (1 - video_viewport_bias_y).
+        // Suppress that second shift and supply the actual top edge.
+        if (!vulkan) out << "video_viewport_bias_y = \"1.0\"\n";
+        const int viewport_y = vulkan ? vp.y - (1080 - vp.h) / 2 : vp.y;
+        out << "custom_viewport_y = \"" << viewport_y << "\"\n";
         out << "custom_viewport_width = \"" << vp.w << "\"\n";
         out << "custom_viewport_height = \"" << vp.h << "\"\n";
         // 23 = ASPECT_RATIO_CUSTOM — the only index that makes RetroArch use
