@@ -80,6 +80,24 @@ std::string fit_to_width(const std::string& text, int max_w, Measure&& measure) 
     return out + ellipsis;
 }
 
+// Keep the editing end of a long single-line field visible. The caller
+// reserves room for the cursor so blinking never moves the text.
+template <class Measure>
+std::string fit_tail_to_width(const std::string& text, int max_w, Measure&& measure) {
+    namespace d = text_fit_detail;
+    if (text.empty() || measure(text) <= max_w) return text;
+    const std::string ellipsis = kFitEllipsis;
+    if (measure(ellipsis) > max_w) return "";
+    const auto count = d::code_points(text);
+    std::size_t lo = 0, hi = count;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (measure(ellipsis + text.substr(d::prefix_bytes(text, mid))) <= max_w) hi = mid;
+        else lo = mid + 1;
+    }
+    return ellipsis + text.substr(d::prefix_bytes(text, lo));
+}
+
 // Word-wraps `text` into at most `max_lines` lines of max_w: lines break at
 // spaces; a single word wider than a line is cut between code points; the
 // last line takes whatever is left, fitted with "…" (fit_to_width).

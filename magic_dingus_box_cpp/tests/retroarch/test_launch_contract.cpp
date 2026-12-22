@@ -1108,3 +1108,19 @@ TEST_CASE("solid bezel games fit the centered picture opening at their actual as
         require_line(output.str(), "custom_viewport_y = \"0\"");
     }
 }
+
+TEST_CASE("Mario 64 is centered vertically in the solid rim on the KMS GL driver",
+          "[retroarch][video][gl]") {
+    retroarch::LaunchOptions opts;
+    opts.display_mode = app::DisplayMode::MODERN_TV;
+    const std::string core = "mupen64plus_next_libretro";
+    opts.renderer = retroarch::renderer_for_core(core);
+    opts.content_aspect = retroarch::n64_content_aspect(core, "Super Mario 64 (USA).z64");
+    opts.bezel_picture = video::IRect{276, 27, 1368, 1026};
+
+    std::ostringstream output;
+    retroarch::write_video_config(output, opts);
+    require_line(output.str(), "custom_viewport_height = \"982\"");
+    require_line(output.str(), "custom_viewport_y = \"49\"");
+    require_line(output.str(), "video_viewport_bias_y = \"1.0\"");
+}

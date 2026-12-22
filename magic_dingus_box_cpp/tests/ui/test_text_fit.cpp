@@ -136,3 +136,10 @@ TEST_CASE("wrap_to_lines with one line is fit_to_width", "[text_fit]") {
     CHECK(ui::wrap_to_lines("", 55, 2, ten_per_cp).empty());
     CHECK(ui::wrap_to_lines("ABC", 55, 0, ten_per_cp).empty());
 }
+
+TEST_CASE("a long keyboard field keeps the newest complete characters visible", "[text_fit]") {
+    CHECK(ui::fit_tail_to_width("ABC", 30, ten_per_cp) == "ABC");
+    CHECK(ui::fit_tail_to_width("ABC", 9, ten_per_cp).empty());
+    CHECK(ui::fit_tail_to_width("ABC", 10, ten_per_cp) == kEll);
+    CHECK(ui::fit_tail_to_width("ABé千🎬", 35, ten_per_cp) == kEll + "千🎬");
+}

@@ -22,7 +22,7 @@
 #include "pairing_screen_renderer.h"
 #include "virtual_keyboard.h" // Added for virtual keyboard rendering
 #include "qrcodegen.hpp" // QR code generation
-#include "text_utf8.h"
+#include "text_fit.h"
 #include "picture_control_layout.h"
 #include "channel_guide_view.h"
 #include "../app/app_state.h"
@@ -253,7 +253,7 @@ void Renderer::render(app::AppState& state) {
         {
             const int title_baseline_offset =
                 title_font_manager_->get_baseline_at_size(theme_->font_title_size);
-            const float title_baseline = 8.0f + title_baseline_offset;
+            const float title_baseline = std::max(8.0f, menu_edge_padding()) + title_baseline_offset;
             const int title_line_height =
                 static_cast<int>(theme_->font_title_size * 1.2f);
             const float header_baseline = title_baseline + title_line_height + 24.0f;
@@ -370,7 +370,9 @@ void Renderer::render_virtual_keyboard(const VirtualKeyboard& keyboard) {
     const float title_baseline =
         (start_y - 80.0f) + ui::overlay::kMinTextInset
         + static_cast<float>(title_font_manager_->get_baseline_at_size(24));
-    draw_text(keyboard.get_title(), start_x, title_baseline, 24, theme_->fg, true);
+    const auto title = fit_to_width(keyboard.get_title(), static_cast<int>(kb_width),
+                                    [&](const std::string& s) { return title_font_manager_->get_text_width(s, 24); });
+    draw_text(title, start_x, title_baseline, 24, theme_->fg, true);
 
     // Text buffer (Input box)
     float input_box_height = 40.0f;
@@ -378,7 +380,9 @@ void Renderer::render_virtual_keyboard(const VirtualKeyboard& keyboard) {
     draw_line(start_x, start_y - 20 + input_box_height, start_x + kb_width, start_y - 20 + input_box_height, 2.0f, theme_->accent);
 
     // Text cursor blinking
-    std::string display_text = keyboard.get_text();
+    const int field_width = static_cast<int>(kb_width - 20.0f) - body_font_manager_->get_text_width("_", 20);
+    std::string display_text = fit_tail_to_width(keyboard.get_text(), field_width,
+        [&](const std::string& s) { return body_font_manager_->get_text_width(s, 20); });
     // Simple cursor visualization
     if (static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 500) % 2 == 0) {
         display_text += "_";
@@ -446,7 +450,7 @@ void Renderer::render_title(float text_alpha, bool /* video_active */, bool /* u
     if (logo_texture_id_ != 0) {
         // Calculate centered position
         // User requested "low enough... not being chopped off"
-        float logo_y = 20.0f; // Top margin
+        float logo_y = std::max(20.0f, menu_edge_padding()); // Top margin
         float logo_x = (width_ - logo_width_) / 2.0f;
         
         // Draw logo quad
@@ -490,7 +494,7 @@ void Renderer::render_title(float text_alpha, bool /* video_active */, bool /* u
         int title_width = title_font_manager_->get_text_width(product_title);
         float title_x = (static_cast<float>(width_) - title_width) / 2.0f;
         int title_baseline_offset = title_font_manager_->get_baseline_at_size(theme_->font_title_size);
-        float title_baseline = 8.0f + title_baseline_offset;
+        float title_baseline = std::max(8.0f, menu_edge_padding()) + title_baseline_offset;
         
         draw_text(product_title, title_x, title_baseline, theme_->font_title_size, theme_->accent, true, text_alpha);
         
@@ -503,10 +507,10 @@ void Renderer::render_title(float text_alpha, bool /* video_active */, bool /* u
     // If logo is used, base it on logo height
     float header_baseline;
     if (logo_texture_id_ != 0) {
-        header_baseline = 20.0f + logo_height_ + 40.0f; // Logo Y + Height + Spacing
+        header_baseline = std::max(20.0f, menu_edge_padding()) + logo_height_ + 40.0f; // Logo Y + Height + Spacing
     } else {
         int title_baseline_offset = title_font_manager_->get_baseline_at_size(theme_->font_title_size);
-        float title_baseline = 8.0f + title_baseline_offset;
+        float title_baseline = std::max(8.0f, menu_edge_padding()) + title_baseline_offset;
         int title_line_height = static_cast<int>(theme_->font_title_size * 1.2f);
         header_baseline = title_baseline + title_line_height + 24.0f;
     }
@@ -516,7 +520,7 @@ void Renderer::render_title(float text_alpha, bool /* video_active */, bool /* u
     int header_width = title_font_manager_->get_text_width(header, theme_->font_heading_size);
     
     // Align the header with the playlist titles (offset by 36.0f to skip numbers)
-    float header_x = static_cast<float>(theme_->margin_x) + 36.0f;
+    float header_x = std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()) + 36.0f;
     
     draw_text(header, header_x, header_baseline, theme_->font_heading_size, theme_->accent2, true, text_alpha);
     
@@ -537,7 +541,7 @@ void Renderer::render_playlist_list(const std::vector<app::Playlist>& playlists,
     // Start after title and playlists header
     // Calculate proper positions using font-size-specific baselines
     int title_baseline_offset = title_font_manager_->get_baseline_at_size(theme_->font_title_size);
-    float title_baseline = 8.0f + title_baseline_offset;
+    float title_baseline = std::max(8.0f, menu_edge_padding()) + title_baseline_offset;
     int title_line_height = static_cast<int>(theme_->font_title_size * 1.2f);
     
     float header_baseline = title_baseline + title_line_height + 24.0f;
@@ -605,7 +609,7 @@ void Renderer::render_playlist_list(const std::vector<app::Playlist>& playlists,
     float arrow_margin = 12.0f;
     // Position arrows aligned with center of "Playlists" header text
     // Header starts at margin_x + 36.0f, "Playlists" is ~100px wide, so center is ~50px in
-    float header_x = static_cast<float>(theme_->margin_x) + 36.0f;
+    float header_x = std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()) + 36.0f;
     float header_text_width = static_cast<float>(title_font_manager_->get_text_width("Playlists", theme_->font_heading_size));
     float arrow_center_x = header_x + (header_text_width / 2.0f);  // Center of "Playlists" text
     float y = start_y;
@@ -652,9 +656,9 @@ void Renderer::render_playlist_list(const std::vector<app::Playlist>& playlists,
         
         // Selection highlight bar (subtle background - very transparent so it doesn't block text)
         if (selected) {
-            float highlight_x = static_cast<float>(theme_->margin_x) + 32.0f;
+            float highlight_x = std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()) + 32.0f;
             float highlight_y = y - 2.0f;
-            float highlight_w = static_cast<float>(width_) - highlight_x - static_cast<float>(theme_->margin_x);
+            float highlight_w = static_cast<float>(width_) - highlight_x - std::max(static_cast<float>(theme_->margin_x), menu_edge_padding());
             float highlight_h = static_cast<float>(theme_->playlist_item_height) + 4.0f;
             
             ui::Color highlight_color = theme_->accent2;
@@ -680,13 +684,13 @@ void Renderer::render_playlist_list(const std::vector<app::Playlist>& playlists,
         int item_baseline_offset = body_font_manager_->get_baseline_at_size(font_size);
         float item_baseline = y + item_baseline_offset;
 
-        float text_x = static_cast<float>(theme_->margin_x) + 36.0f;
+        float text_x = std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()) + 36.0f;
 
         if (playlist_idx == 0) {
             // Draw shuffle icon (crossed arrows) instead of channel number for Master Shuffle
             float line_height = static_cast<float>(font_size) * 1.2f;
             float icon_cy = y + line_height * 0.45f;
-            float icon_x = static_cast<float>(theme_->margin_x) + 2.0f;
+            float icon_x = std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()) + 2.0f;
             float icon_w = 16.0f;
             float icon_h = 10.0f;
             float half_h = icon_h / 2.0f;
@@ -734,9 +738,13 @@ void Renderer::render_playlist_list(const std::vector<app::Playlist>& playlists,
             glBindVertexArray(0);
         } else {
             // Draw channel number for regular playlists
-            draw_text(channel_num, static_cast<float>(theme_->margin_x), item_baseline, theme_->font_small_size, channel_color, false, text_alpha);
+            draw_text(channel_num, std::max(static_cast<float>(theme_->margin_x), menu_edge_padding()), item_baseline, theme_->font_small_size, channel_color, false, text_alpha);
         }
 
+        const int label_width = static_cast<int>(width_ - text_x - menu_edge_padding() - 22.0f);
+        text = fit_to_width(text, label_width, [&](const std::string& s) {
+            return body_font_manager_->get_text_width(s, font_size);
+        });
         // Draw playlist text on the same baseline - use body font
         draw_text(text, text_x, item_baseline, font_size, text_color, false, text_alpha);
 
@@ -990,8 +998,14 @@ void Renderer::render_loading_overlay(const app::AppState& state) {
 void Renderer::render_footer(const app::AppState& state, float text_alpha, bool video_active, bool ui_visible_when_playing) {
     // Footer baseline position (bottom-right, MTV-style)
     // Position baseline so text appears at height - 60
-    float footer_baseline = static_cast<float>(height_ - 60) + body_font_manager_->get_baseline_at_size(theme_->font_small_size);
+    float footer_baseline = static_cast<float>(height_ - 60) - menu_edge_padding() + body_font_manager_->get_baseline_at_size(theme_->font_small_size);
     
+    const auto fit_footer = [&](const std::string& text) {
+        return fit_to_width(text, static_cast<int>(width_ - 80.0f - menu_edge_padding()),
+                            [&](const std::string& s) {
+                                return body_font_manager_->get_text_width(s, theme_->font_small_size);
+                            });
+    };
     // When video is active and UI overlay is visible, show title, artist, and duration
     if (video_active && ui_visible_when_playing && state.current_playlist_index >= 0 && state.current_item_index >= 0) {
         // Get current playing item
@@ -1001,7 +1015,7 @@ void Renderer::render_footer(const app::AppState& state, float text_alpha, bool 
                 const auto& item = pl.items[state.current_item_index];
                 
                 // Line 1: Title
-                std::string title = item.title.empty() ? "Untitled" : item.title;
+                std::string title = fit_footer(item.title.empty() ? "Untitled" : item.title);
                 int title_width = body_font_manager_->get_text_width(title, theme_->font_small_size);
                 float title_x = static_cast<float>(width_) - title_width - 80.0f;
                 draw_text(title, title_x, footer_baseline, theme_->font_small_size, theme_->fg, false, text_alpha);
@@ -1044,9 +1058,10 @@ void Renderer::render_footer(const app::AppState& state, float text_alpha, bool 
                 // Line 2: Artist (if available)
                 if (!item.artist.empty()) {
                     float artist_baseline = footer_baseline + 18.0f;
-                    int artist_width = body_font_manager_->get_text_width(item.artist, theme_->font_small_size);
+                    const auto artist = fit_footer(item.artist);
+                    int artist_width = body_font_manager_->get_text_width(artist, theme_->font_small_size);
                     float artist_x = static_cast<float>(width_) - artist_width - 80.0f;
-                    draw_text(item.artist, artist_x, artist_baseline, theme_->font_small_size, theme_->fg, false, text_alpha);
+                    draw_text(artist, artist_x, artist_baseline, theme_->font_small_size, theme_->fg, false, text_alpha);
                 }
                 
                 // Line 3: Video progress (elapsed / duration)
@@ -1066,9 +1081,9 @@ void Renderer::render_footer(const app::AppState& state, float text_alpha, bool 
     }
     
     // Default footer: Status text and time (when not showing video info)
-    std::string status = state.status_text;
+    std::string status = fit_footer(state.status_text);
     if (!status.empty()) {
-        int status_width = body_font_manager_->get_text_width(status);
+        int status_width = body_font_manager_->get_text_width(status, theme_->font_small_size);
         float status_x = static_cast<float>(width_) - status_width - 80.0f;
         draw_text(status, status_x, footer_baseline, theme_->font_small_size, theme_->fg, false, text_alpha);
     }
