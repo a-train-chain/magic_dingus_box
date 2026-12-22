@@ -172,6 +172,38 @@ mdb_shred_file() {
     rm -f "$f"
 }
 
+# ext4 keeps a few thousand blocks (16 MB on a 64 GB card) back from every
+# writer, root included, so even a fill that runs to ENOSPC leaves that many
+# old blocks as they were. DROP sets it to 0 and notes the old value in
+# RECORD; RESTORE puts it back. A reboot resets it by itself.
+mdb_hidden_reserve_drop() {
+    local file value record="$2"
+    file="${MDB_EXT4_SYSFS:-/sys/fs/ext4}/$(basename "$1")/reserved_clusters"
+    value="$(cat "$file" 2>/dev/null)" || return 1
+    [[ "$value" =~ ^[0-9]+$ ]] || return 1
+    [[ "$value" == 0 ]] && return 0
+    printf '%s %s\n' "$value" "$file" > "$record" && echo 0 > "$file"
+}
+mdb_hidden_reserve_restore() {
+    local value="" file="" record="$1"
+    [[ -f "$record" ]] || return 0
+    read -r value file < "$record" || true
+    if [[ -n "$file" && -e "$file" ]]; then
+        echo "$value" > "$file" || return 1
+    fi
+    rm -f "$record"
+}
+
+# Space a program reserved in a file but never wrote still holds whatever was
+# there before. Rewriting the file in place replaces it with real zeros.
+mdb_write_out() {
+    local f
+    for f in "$@"; do
+        [[ -f "$f" ]] || continue
+        dd if="$f" of="$f" bs=65536 conv=notrunc 2>/dev/null || true
+    done
+}
+
 # Shred every file in a stash directory, then remove it. The `restored` flag
 # goes last of all, so an interrupted destroy is still recognisable as an
 # already-restored stash.

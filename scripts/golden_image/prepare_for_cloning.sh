@@ -718,17 +718,12 @@ SECRET_PATHS=(
     "/opt/magic_dingus_box/magic_dingus_box_cpp/data/flask_secret.key"
     "/opt/magic_dingus_box/magic_dingus_box_cpp/build/data/flask_secret.key"
     "/home/magic/.config/magic_dingus_box/tmdb_api_key*"
-    "/opt/magic_dingus_box/services/config/qbittorrent/qBittorrent/qBittorrent.conf"
-    # qBittorrent's own state, beyond the one conf file this list used to
-    # name. BT_backup holds a .torrent and a .fastresume per download the
-    # box has ever taken — file names, sizes and tracker URLs — so the
-    # artifact shipped a readable inventory of the operator's entire
-    # download history under a path nothing was watching. The rest is
-    # session/UI state that no fresh unit should inherit.
-    "/opt/magic_dingus_box/services/config/qbittorrent/qBittorrent/data/BT_backup/**"
-    "/opt/magic_dingus_box/services/config/qbittorrent/qBittorrent/data/logs/**"
-    "/opt/magic_dingus_box/services/config/qbittorrent/qBittorrent/data/GeoDB/**"
-    "/opt/magic_dingus_box/services/config/qbittorrent/qBittorrent/watched_folders.json"
+    # All of qBittorrent's folder: the WebUI password hash, a .torrent and a
+    # .fastresume per download, and logs naming every download the box took.
+    # Not listed one by one: the list said qBittorrent/data/BT_backup and
+    # qBittorrent/data/logs, this image keeps them without the data/, and 284
+    # log files would have shipped (rehearsal, 2026-12-22).
+    "/opt/magic_dingus_box/services/config/qbittorrent/**"
     # Watch history (Phase 3). media_browser.db's watch_state table is the
     # operator's complete viewing record — every episode/movie watched, resume
     # positions, timestamps. Personal data, not product content; the kiosk
@@ -1516,6 +1511,7 @@ leak_checks=(
     '/opt/magic_dingus_box/services/config/radarr|radarr.db*'
     '/opt/magic_dingus_box/services/config/sonarr|sonarr.db*'
     '/opt/magic_dingus_box/services/config/prowlarr|prowlarr.db*'
+    '/opt/magic_dingus_box/services/config/qbittorrent|*'
     '/opt/magic_dingus_box/magic_dingus_box_cpp|media_browser.db*'
     # Operator outbound identity (authorized_keys is intentionally NOT
     # checked — it ships by owner decision).
@@ -1640,7 +1636,11 @@ log "[4b/5] Vacuuming journal + audit logs..."
 # work survives, then rotate again so the now-active file starts empty.
 journalctl --rotate 2>/dev/null || true
 journalctl --vacuum-time=1s 2>&1 | tail -1 | sed 's/^/    /' || true
-journalctl --rotate 2>/dev/null || true
+# Then keep the journal in RAM until restore_after_cloning.sh flushes it back.
+# journald preallocates 8 MB files, and the part it has not written yet still
+# holds the old contents of those blocks, out of the fill's reach.
+journalctl --relinquish-var 2>/dev/null || true
+rm -f /var/log/journal/*/*.journal* 2>/dev/null || true
 if [[ -d /var/log/audit ]]; then
     # Truncate in place rather than delete: auditd holds the fd open and
     # keeps writing; a deleted file would hold its blocks invisibly until
@@ -1727,6 +1727,7 @@ else
         # Order matters: free the space FIRST, so that whatever comes next
         # (including a human logging in to see what happened) has room.
         rm -f "$ZERO_FILE" "$ZERO_TAIL" "$BOOT_ZERO" 2>/dev/null || true
+        mdb_hidden_reserve_restore "${BACKUP_DIR}/hidden_reserve" || true
         [[ "${RESERVE_RESTORED:-0}" == "1" ]] || return 0
         RESERVE_RESTORED=0
         if tune2fs -r "$RESERVE_BLOCKS" "$ROOT_DEV" >/dev/null 2>&1; then
@@ -1753,6 +1754,11 @@ else
         log "         ~$(( ${RESERVE_BLOCKS:-0} * 4 / 1024 )) MB of free space will NOT be"
         log "         zeroed and may carry deleted-file remnants into the image."
     fi
+
+    # Mesa's shader caches reserve space the same way journald does.
+    find /home/magic/.cache /root/.cache /var/lib/lightdm/.cache -path '*mesa_shader_cache*' \
+         -type f -print0 2>/dev/null \
+        | while IFS= read -r -d '' _f; do mdb_write_out "$_f"; done || true
 
     avail_mb=$(df -Pm / | awk 'NR==2 {print $4}')
     log "[4c/5] Zeroing ~${avail_mb} MB of free space, including the ${RESERVE_BLOCKS:-0}-block root reserve (10-20 min on SD)..."
@@ -1789,6 +1795,14 @@ else
     # spanning the whole multi-GB fill, which is what made a zero margin
     # unsafe in the first place. Both files are removed by the trap on any
     # exit path, and stage 2 is freed first so the box is never left tight.
+    #
+    # Even that stops short of ext4's own hidden reserve, which is where the
+    # 2026-12-22 rehearsal found PROWLARR_API_KEY. Dropped only for this short
+    # stage.
+    if ! mdb_hidden_reserve_drop "$ROOT_DEV" "${BACKUP_DIR}/hidden_reserve"; then
+        log "[4c/5] WARNING: could not drop ext4's hidden reserve on ${ROOT_DEV}: up to"
+        log "         16 MB of old blocks stay unwritten (the image scan still checks them)"
+    fi
     dd if=/dev/zero of="$ZERO_TAIL" bs=1M status=none 2>/dev/null || true
     sync
     rm -f "$ZERO_TAIL"

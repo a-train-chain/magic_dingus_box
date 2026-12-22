@@ -225,6 +225,9 @@ fi
 rm -f /var/tmp/mdb-zerofill.tmp /var/tmp/mdb-zerofill-tail.tmp \
       /boot/firmware/.mdb-zerofill.tmp 2>/dev/null || true
 
+mdb_hidden_reserve_restore "${BACKUP_DIR}/hidden_reserve" \
+    || log "[1/4] WARN: ext4's hidden reserve was not restored (a reboot does it)"
+
 if [[ -f "${BACKUP_DIR}/reserve_blocks" ]]; then
     read -r _blocks _dev < "${BACKUP_DIR}/reserve_blocks" || true
     if [[ -n "${_blocks:-}" && -n "${_dev:-}" ]]; then
@@ -247,6 +250,9 @@ if [[ -f "${BACKUP_DIR}/reserve_blocks" ]]; then
     fi
     unset _blocks _dev _current
 fi
+
+# prepare kept the journal in RAM so nothing of it was on the card.
+journalctl --flush 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Step 2: Disable magic-first-boot.service
