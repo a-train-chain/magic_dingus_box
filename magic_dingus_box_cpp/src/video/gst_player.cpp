@@ -1,4 +1,5 @@
 #include "gst_player.h"
+#include "audio_track.h"
 #include "decoder_policy.h"
 #include "gst_helpers.h"
 #include "../utils/logger.h"
@@ -392,6 +393,10 @@ gboolean GstPlayer::bus_call(GstBus* /*bus*/, GstMessage* msg, gpointer data) {
                     g_object_get(player->playbin_, "n-audio", &audio_tracks,
                                  "n-video", &video_tracks, nullptr);
                     player->audio_only_stream_ = audio_tracks > 0 && video_tracks == 0;
+                    if (audio_tracks > 1 && !player->audio_track_chosen_) {
+                        player->choose_audio_track(audio_tracks);
+                    }
+                    player->audio_track_chosen_ = true;
 
                     // Inspect pipeline to see what decoder is used (only once per pipeline)
                     if (!player->decoder_inspected_) {
@@ -722,6 +727,41 @@ void GstPlayer::fire_seek() {
     control_.submit(std::move(cmd));
 }
 
+void GstPlayer::choose_audio_track(int count) {
+    std::vector<AudioTrack> tracks;
+    for (int i = 0; i < count; ++i) {
+        AudioTrack t;
+        GstTagList* tags = nullptr;
+        g_signal_emit_by_name(playbin_, "get-audio-tags", i, &tags);
+        if (tags) {
+            const auto text = [tags](const char* tag) {
+                gchar* value = nullptr;
+                std::string out;
+                if (gst_tag_list_get_string(tags, tag, &value)) out = value;
+                g_free(value);
+                return out;
+            };
+            t.language = text(GST_TAG_LANGUAGE_CODE);
+            t.title = text(GST_TAG_TITLE);
+            gst_tag_list_unref(tags);
+        }
+        tracks.push_back(std::move(t));
+    }
+    // Compared with what is playing, not assumed to be the first: playbin keeps
+    // the track number chosen for the file before this one.
+    const int wanted = audio_track_to_play(tracks);
+    gint current = -1;
+    g_object_get(playbin_, "current-audio", &current, nullptr);
+    if (current == wanted || (current < 0 && wanted == 0)) return;
+    LOG_INFO("Audio: playing track {} of {} ('{}')", wanted + 1, count,
+             tracks[wanted].language);
+    PipelineCommand cmd;
+    cmd.op = PipelineOp::Audio;
+    cmd.audio_track = wanted;
+    cmd.target = pipeline_ref();
+    control_.submit(std::move(cmd));
+}
+
 void GstPlayer::stop() {
     if (!initialized_) return;
 
@@ -740,6 +780,7 @@ void GstPlayer::stop() {
 
 void GstPlayer::forget_stream() {
     audio_only_stream_ = false;
+    audio_track_chosen_ = false;
     is_playing_ = false;
     is_paused_ = false;
     at_eos_ = false;
@@ -901,6 +942,9 @@ void GstPlayer::execute(const PipelineCommand& cmd) {
                 // must not clear the NEXT stream's seek (update_state()).
                 rejected_seek_serial_ = cmd.generation;
             }
+            break;
+        case PipelineOp::Audio:
+            g_object_set(G_OBJECT(pipeline), "current-audio", cmd.audio_track, nullptr);
             break;
     }
     const double took =

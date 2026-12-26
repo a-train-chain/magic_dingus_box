@@ -9,6 +9,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -35,6 +36,22 @@ class Box:
         self.qbit_up = True
         self.radarr_up = True
         self.calls = []
+        self.movies, self.history = [], {}
+        self.history_error = None
+
+    def arrived(self, audio, movie=89, original="English", days_ago=0, how="Search"):
+        """A film Radarr downloaded and put in the library."""
+        when = datetime.now(timezone.utc) - timedelta(days=days_ago)
+        self.movies.append({"id": movie, "title": "Arrived Film",
+                            "originalLanguage": {"id": 1, "name": original},
+                            "movieFile": {"id": movie + 1000,
+                                          "dateAdded": when.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                          "mediaInfo": {"audioLanguages": audio}}})
+        self.history[movie] = [
+            {"id": 7, "eventType": "downloadFolderImported", "downloadId": "FF", "data": {}},
+            {"id": 6, "eventType": "grabbed", "downloadId": "FF",
+             "sourceTitle": "Arrived.Film.1080p", "data": {"releaseSource": how}},
+            {"id": 5, "eventType": "grabbed", "downloadId": "EE", "data": {"releaseSource": "Search"}}]
 
     def film(self, h, state="stalledDL", have=0, size=2 * GB, movie=61, title="Stuck.Film"):
         self.torrents[h] = {"hash": h, "state": state, "completed": have,
@@ -52,7 +69,15 @@ class Box:
             return {"records": [dict(r) for r in rows]}
         if path == "/indexer":
             return self.sites
+        if path == "/movie":
+            return self.movies if app == "radarr" else []
+        if path.startswith("/history/movie?"):
+            return self.history[int(path.split("movieId=")[1].split("&")[0])]
         self.calls.append((app, method, path, body))
+        if path.startswith("/history/failed/") and self.history_error:
+            raise self.history_error
+        if path.startswith("/moviefile/"):
+            return None
         if path.startswith("/release?"):
             if self.release_error:
                 raise self.release_error
@@ -347,6 +372,62 @@ class StuckDownloads(unittest.TestCase):
         self.box.film("aabbccddee", have=GB)
         self.box.run(60)
         self.assertRegex(self.box.output, r"watching aabbcc.*50%.*45 min")
+
+
+class WrongLanguage(unittest.TestCase):
+    """A film that arrived with no English in it, whatever its name said."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.box = Box(d.name)
+
+    def did(self):
+        self.box.run(15)
+        self.assertEqual(self.box.exit_code, 0)
+        return [(m, p) for _, m, p, _ in self.box.calls]
+
+    def test_a_film_with_no_english_is_replaced(self):
+        for audio in ("spa", "spa/fre"):
+            with self.subTest(audio):
+                self.setUp()
+                self.box.arrived(audio)
+                # Turned away first: the search must not find it again.
+                self.assertEqual(self.did(), [("POST", "/history/failed/6"),
+                                              ("DELETE", "/moviefile/1089"),
+                                              ("POST", "/command")])
+                self.assertEqual(self.box.searches()[-1],
+                                 {"name": "MoviesSearch", "movieIds": [89]})
+
+    def test_a_film_that_has_english_or_might_is_kept(self):
+        # "spa/eng": the player picks the English track.
+        for audio in ("eng", "spa/eng", "und", "", None, "und/spa"):
+            with self.subTest(audio):
+                self.setUp()
+                self.box.arrived(audio)
+                self.assertEqual(self.did(), [])
+
+    def test_a_foreign_film_is_kept(self):
+        self.box.arrived("kor", original="Korean")
+        self.assertEqual(self.did(), [])
+
+    def test_only_what_just_arrived(self):
+        self.box.arrived("spa", days_ago=5)
+        self.assertEqual(self.did(), [])
+
+    def test_a_copy_picked_by_hand_is_kept(self):
+        self.box.arrived("spa", how="InteractiveSearch")
+        self.assertEqual(self.did(), [])
+
+    def test_a_file_radarr_did_not_download_is_kept(self):
+        self.box.arrived("spa")
+        self.box.history[89] = []
+        self.assertEqual(self.did(), [])
+
+    def test_nothing_is_deleted_if_the_copy_cannot_be_turned_away(self):
+        self.box.arrived("spa")
+        self.box.history_error = ConnectionResetError("reset")
+        self.assertEqual(self.did(), [("POST", "/history/failed/6")])
 
 
 if __name__ == "__main__":

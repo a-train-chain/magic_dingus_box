@@ -129,6 +129,7 @@ private:
     std::atomic<double> volume_pct_{100.0};
     std::atomic<bool> tuner_muted_{false};  // read by the worker before starting a load
     bool audio_only_stream_ = false;       // discovered at PLAYING, cleared when the stream changes
+    bool audio_track_chosen_ = false;      // once per stream
     // Written by the control thread once a load's NULL has run (see
     // frames_current()); stream_generation_ is the render thread's own.
     std::atomic<uint64_t> flushed_generation_{0};
@@ -202,6 +203,7 @@ private:
     // Issue the actual gst_element_seek_simple for pending_seek_target_ns_
     // and mark a seek in progress. Caller must have set the target/snap.
     void fire_seek();
+    void choose_audio_track(int count);  // audio_track.h; once per stream
 
     void update_position();
 
