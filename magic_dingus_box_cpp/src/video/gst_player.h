@@ -4,7 +4,7 @@
 #include "deferred_start.h"
 #include "log_rate_limit.h"
 #include "pipeline_control.h"
-#include "query_cache.h"
+#include "position_probe.h"
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <string>
@@ -141,20 +141,16 @@ private:
     // stream never matches.
     std::atomic<uint64_t> rejected_seek_serial_{0};
     uint64_t seek_serial_ = 0;
-    // Per-frame memo of the two pipeline queries (query_cache.h):
-    // update_position() refreshes them once per frame, the getters reuse
-    // that answer for the rest of the frame. Invalidated by seeks/stop.
-    QueryCache position_query_;
-    QueryCache duration_query_;
+    // Position and duration are asked for on a thread of their own
+    // (position_probe.h). The epoch changes with every stream and every seek.
+    std::uint64_t probe_epoch_ = 0;
+    bool position_known_ = false;  // this stream has answered at least once
     
     // Bus message dispatcher. Called from update_state()'s polling drain
     // (NOT registered with gst_bus_add_watch — see gst_player.cpp::update_state
     // for the rationale on why we poll instead of using GLib watches).
     static gboolean bus_call(GstBus* bus, GstMessage* msg, gpointer data);
 
-    // Deferred decoder inspection (counts down frames after playback starts)
-    int decoder_inspect_frames_;
-    bool decoder_inspected_ = false;  // Guard to run decoder inspection only once per pipeline
     uint64_t stream_generation_ = 0;  // Bumped by every load_file(); see stream_generation()
 
     // QoS warning rate-limiter state (v1.6.x). GStreamer emits one QOS
@@ -206,6 +202,7 @@ private:
     void choose_audio_track(int count);  // audio_track.h; once per stream
 
     void update_position();
+    static PositionProbe::Reading ask_position(const std::shared_ptr<void>& target);
 
     // The pipeline as an owned reference for a queued command.
     std::shared_ptr<void> pipeline_ref() const;
@@ -224,6 +221,8 @@ private:
     // then saw "duration 40.1, position 1.68" and raised video_active for a
     // stream that did not exist (Pi 5, 2026-11-13).
     void forget_stream();
+
+    PositionProbe probe_{&GstPlayer::ask_position};
 
     // Every pipeline state change, seek and volume change runs here, off
     // the render thread (pipeline_control.h). Declared LAST: destroyed

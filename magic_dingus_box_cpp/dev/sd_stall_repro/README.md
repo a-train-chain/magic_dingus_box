@@ -45,6 +45,14 @@ as main.cpp does. The verdict line is `RESULT loop-never-blocked` or
 | origin/main | `stop()` blocked 10.76 s | `load_file()` blocked 18.00 s |
 | control thread | longest call 0.000 s, longest loop gap 0.025 s | longest call 0.000 s, longest loop gap 0.023 s |
 
+## Held locks
+
+`run.sh --locks` plays the file and holds each element's object lock for 1 s
+in turn. It reproduces the 1-2 s freeze about half a second into a film
+(magicpi5, 2026-12-26): GStreamer's position and duration queries take the
+lock of nearly every element, and so did a debug walk over the decoders.
+Main blocked with 18 of 26 elements; since `video/position_probe.h` none do.
+
 ## Limits
 
 - A delayed `read()` stands in for a read queued behind write-back. The
