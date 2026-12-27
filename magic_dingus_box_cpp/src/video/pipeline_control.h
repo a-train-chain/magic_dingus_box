@@ -57,7 +57,7 @@
 
 namespace video {
 
-enum class PipelineOp { Stop, Load, Play, Pause, Seek };
+enum class PipelineOp { Stop, Load, Play, Pause, Seek, Audio };
 
 inline const char* pipeline_op_name(PipelineOp op) {
     switch (op) {
@@ -66,6 +66,7 @@ inline const char* pipeline_op_name(PipelineOp op) {
         case PipelineOp::Play: return "play";
         case PipelineOp::Pause: return "pause";
         case PipelineOp::Seek: return "seek";
+        case PipelineOp::Audio: return "audio track";
     }
     return "?";
 }
@@ -81,6 +82,7 @@ struct PipelineCommand {
     std::uint64_t generation = 0;
     std::int64_t seek_target_ns = 0;  // Seek
     int seek_flags = 0;               // Seek (GstSeekFlags)
+    int audio_track = 0;              // Audio
     Clock::time_point issued_at{};
     // The pipeline the command acts on — a reference the owner took, so a
     // dropped command releases it. Opaque here (no GStreamer in this file).
@@ -110,6 +112,7 @@ inline constexpr std::chrono::milliseconds kMaxStopSettle{1000};
 //   - play / pause: replaces a play or pause at the back.
 //   - seek:  replaces a seek at the back (the coalescer in GstPlayer keeps
 //            one in flight; this only bounds a stalled queue).
+//   - audio: a stop or load drops it (it names a track of that stream).
 inline void coalesce_into(std::deque<PipelineCommand>& queued, PipelineCommand cmd) {
     switch (cmd.op) {
         case PipelineOp::Stop:
@@ -143,6 +146,8 @@ inline void coalesce_into(std::deque<PipelineCommand>& queued, PipelineCommand c
             if (!queued.empty() && queued.back().op == PipelineOp::Seek) {
                 queued.pop_back();
             }
+            break;
+        case PipelineOp::Audio:
             break;
     }
     queued.push_back(std::move(cmd));

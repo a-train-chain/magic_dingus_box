@@ -117,6 +117,22 @@ TEST_CASE("coalesce: a stop makes everything not yet started moot", "[pipeline_c
     CHECK(ops(q) == std::vector<PipelineOp>{PipelineOp::Stop});
 }
 
+TEST_CASE("coalesce: an audio track never reaches the next stream", "[pipeline_control]") {
+    for (PipelineOp next : {PipelineOp::Stop, PipelineOp::Load}) {
+        std::deque<PipelineCommand> q;
+        video::coalesce_into(q, cmd(PipelineOp::Audio));
+        video::coalesce_into(q, cmd(next));
+        CHECK(ops(q) == std::vector<PipelineOp>{next});
+    }
+    // ...while a resume seek or a pause leaves it in place, and in order.
+    std::deque<PipelineCommand> q;
+    video::coalesce_into(q, cmd(PipelineOp::Audio));
+    video::coalesce_into(q, cmd(PipelineOp::Seek));
+    video::coalesce_into(q, cmd(PipelineOp::Pause));
+    CHECK(ops(q) == std::vector<PipelineOp>{PipelineOp::Audio, PipelineOp::Seek,
+                                            PipelineOp::Pause});
+}
+
 TEST_CASE("coalesce: a stop that drops a load ends where load-then-stop ended",
           "[pipeline_control]") {
     // The old synchronous load set the URI and flushed its stream before the

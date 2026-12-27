@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Auto-blocklist Radarr/Sonarr queue items that will never finish on their own.
 
-Two failure classes are handled, for BOTH *arrs:
+Three failure classes are handled, the first two for BOTH *arrs:
 
 1. STUCK WARNINGS (the original 2026-05-26 scam-completion case): trash
    indexers post torrents whose name reads as a legitimate release
@@ -34,6 +34,13 @@ Two failure classes are handled, for BOTH *arrs:
    and why the minute or two of reconnecting after every resume can't add
    up: the next byte clears it.
 
+3. NO ENGLISH (films): an English film whose file turns out to hold only
+   other languages. The Custom Formats go by the release NAME, and a name
+   can say nothing; once the file is in the library Radarr has read its
+   real audio tracks. The copy is blocklisted, the file deleted and a new
+   search started. Only for a file Radarr picked by itself in the last
+   LANGUAGE_WINDOW_DAYS, and only when every track names its language.
+
 For each condemned record this watchdog:
   1. Removes the queue item with blocklist=true (so the same release
      never gets grabbed again) + removeFromClient=true (qBit deletes
@@ -63,6 +70,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Connection-level failures that must never flap the unit: OSError covers
@@ -106,6 +114,11 @@ QUEUE_RE = re.compile(r"\bqueued?\b", re.IGNORECASE)
 STALL_STATE_FILE = Path("/var/lib/magic-dingus/stall_watch.json")
 CLOCK_KEYS = ("added", "active", "counting", "have", "mark", "quiet", "crawl")
 QBIT_BASE = "http://localhost:8080/api/v2"
+
+# Failure class 3. Track languages as Radarr lists them: "spa/eng".
+ENGLISH = {"eng", "en"}
+UNNAMED = {"", "und", "mul", "mis", "zxx", "unk"}
+LANGUAGE_WINDOW_DAYS = 3
 
 
 def env_var(name):
@@ -427,6 +440,44 @@ def radarr_pass(key, records, stuck):
             print(f"  ✗ search failed: {e}", file=sys.stderr)
 
 
+def without_english(movie, now) -> bool:
+    """An English film that just arrived with only other languages in it."""
+    f = movie.get("movieFile") or {}
+    tracks = str((f.get("mediaInfo") or {}).get("audioLanguages") or "").lower().split("/")
+    if (movie.get("originalLanguage") or {}).get("name") != "English":
+        return False
+    if any(t in ENGLISH or t in UNNAMED for t in tracks):
+        return False
+    added = datetime.strptime(f["dateAdded"][:19], "%Y-%m-%dT%H:%M:%S")
+    return now - added.replace(tzinfo=timezone.utc) < timedelta(days=LANGUAGE_WINDOW_DAYS)
+
+
+def language_pass(key):
+    try:
+        wrong = [m for m in api(RADARR_BASE, key, "GET", "/movie") or []
+                 if without_english(m, datetime.now(timezone.utc))]
+        for m in wrong:
+            history = api(RADARR_BASE, key, "GET",
+                          f"/history/movie?movieId={m['id']}") or []
+            came_from = next((h.get("downloadId") for h in history
+                              if h.get("eventType") == "downloadFolderImported"), None)
+            grab = next((h for h in history if h.get("eventType") == "grabbed"
+                         and came_from and h.get("downloadId") == came_from), None)
+            # Not Radarr's own download, or a copy somebody chose: theirs to keep.
+            if not grab or (grab.get("data") or {}).get("releaseSource") == "InteractiveSearch":
+                continue
+            print(f"[auto-blocklist] radarr: {m['title']!r} arrived without English "
+                  f"({m['movieFile']['mediaInfo']['audioLanguages']}); replacing it")
+            # In this order: the search must not find the same copy again, and
+            # nothing is deleted unless it has been turned away.
+            api(RADARR_BASE, key, "POST", f"/history/failed/{grab['id']}")
+            api(RADARR_BASE, key, "DELETE", f"/moviefile/{m['movieFile']['id']}")
+            api(RADARR_BASE, key, "POST", "/command",
+                {"name": "MoviesSearch", "movieIds": [m["id"]]})
+    except (*NET_ERRORS, KeyError, TypeError) as e:
+        print(f"[auto-blocklist] language check stopped: {e!r}", file=sys.stderr)
+
+
 def sonarr_search_already_active(key, series_id, season) -> bool:
     """Cheap idempotence guard against a double-grab: skip firing a
     SeasonSearch when Sonarr already has an equivalent search in flight
@@ -536,6 +587,7 @@ def main() -> int:
 
     if radarr:
         radarr_pass(radarr[1], radarr[2], stuck)
+        language_pass(radarr[1])
     if sonarr:
         sonarr_pass(sonarr[1], sonarr[2], stuck)
     return 0
