@@ -97,18 +97,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 AM; manually chosen programmes finish whole.
 
 ### Fixed
-- **The TV app no longer piles up memory film after film.** It kept most of
-  what each film had used; it now hands it back when the film closes, and
-  needs less while one plays. The VPN helper does the same with its server
-  list. Both matter most on 2 GB boxes.
-- **The movie services make way for a film sooner.** They are closed at once
-  instead of being given two seconds they never managed to use.
 - **English movies arrive, and play, in English.** Some downloads carry
   another language first and call themselves only "Dual" or "Dub"; the box
   took them for English. It now turns those copies away, for shows too. A
   file with several languages plays its English track, including ones
   already on your drive, and a new English movie that turns out to have no
   English at all is replaced by itself.
+- **The TV app no longer piles up memory film after film.** It kept most of
+  what each film had used; it now hands it back when the film closes, and
+  needs less while one plays. The VPN helper does the same with its server
+  list. Both matter most on 2 GB boxes.
+- **The movie services make way for a film sooner.** They are closed at once
+  instead of being given two seconds they never managed to use.
 - **Movies no longer looks empty when something is offline.** With no
   internet, the VPN down or the movie service still starting, screens said
   there were no movies, or Movies vanished from the menu. Now:
