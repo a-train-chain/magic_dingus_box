@@ -73,14 +73,14 @@ CLAIMS_FILE="${PLAYBACK_OWNED_FILE}.claims"
 # Env-overridable for the test harness (scripts/tests/test_gluetun_cascade.py).
 COMPOSE_DIR="${COMPOSE_DIR:-/opt/magic_dingus_box/services}"
 
-# `docker stop -t TIMEOUT` gives the container TIMEOUT seconds for a
-# SIGTERM-clean shutdown before SIGKILL. We pass ALL containers in a
-# single `docker stop` so they're stopped in PARALLEL — sequential stop
-# of 3 containers at 5 s each can take up to 15 s, which exceeded the
-# 10 s systemd watchdog on PlaybackScreen::enter() and caused the kiosk
-# to be SIGABRT'd mid-playback-init. Parallel stop with a tighter 2 s
-# timeout puts worst-case wall time at ~3 s — comfortable headroom.
-STOP_TIMEOUT_S=2
+# No grace period: `docker stop -t 0` is a SIGTERM followed at once by SIGKILL.
+# It used to be 2 s, and on magicpi5 (Dec 2026) Radarr, Sonarr and Prowlarr
+# ran past it 24 times out of 24, so they were always killed anyway — after
+# 2 s of pulling their swapped-out memory back in while the film was loading.
+# Measured there: services gone 1.3 s after the script starts, was 3.9 s.
+# Their databases survive a kill (SQLite rolls the write-ahead log back).
+# All containers go in ONE `docker stop`, so they stop in parallel.
+STOP_TIMEOUT_S=0
 
 # Shared compose lock (same path/fd as gluetun_cascade_restart.sh,
 # storage_attach.sh, migrate_hardlink_layout.sh, clear_radarr_cooldowns.py):
