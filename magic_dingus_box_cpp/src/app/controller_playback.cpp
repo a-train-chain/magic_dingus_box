@@ -214,6 +214,7 @@ std::string Controller::status_text() const {
     
     double pos = get_position();
     double dur = get_duration();
+    if (dur <= 0) return "";  // nothing loaded: no "0:00" on the idle menu
     
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(1);
@@ -222,11 +223,9 @@ std::string Controller::status_text() const {
     int pos_sec = static_cast<int>(pos) % 60;
     oss << pos_min << ":" << std::setfill('0') << std::setw(2) << pos_sec;
     
-    if (dur > 0) {
-        int dur_min = static_cast<int>(dur / 60);
-        int dur_sec = static_cast<int>(dur) % 60;
-        oss << " / " << dur_min << ":" << std::setfill('0') << std::setw(2) << dur_sec;
-    }
+    int dur_min = static_cast<int>(dur / 60);
+    int dur_sec = static_cast<int>(dur) % 60;
+    oss << " / " << dur_min << ":" << std::setfill('0') << std::setw(2) << dur_sec;
     
     return oss.str();
 }
