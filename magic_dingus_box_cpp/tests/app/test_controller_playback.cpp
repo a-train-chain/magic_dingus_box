@@ -99,6 +99,21 @@ struct Rig {
     }
 };
 
+// ── status_text ──────────────────────────────────────────────────────────
+
+TEST_CASE("status_text: empty with nothing loaded, elapsed and length while playing",
+          "[controller][status_text]") {
+    Rig r;
+    // The idle menu's footer draws this as it is: "0:00" sat there for good.
+    CHECK(r.controller.status_text() == "");
+    r.player.position = 2.0;  // the intro leaves its position behind
+    CHECK(r.controller.status_text() == "");
+
+    r.player.position = 65.0;
+    r.player.duration = 600.0;
+    CHECK(r.controller.status_text() == "1:05 / 10:00");
+}
+
 // ── update_state: video_active ───────────────────────────────────────────
 
 TEST_CASE("update_state: rising edge on the first frame with a loaded, playing stream",

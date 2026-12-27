@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 AM; manually chosen programmes finish whole.
 
 ### Fixed
+- **No more stray "0:00" on the menu.** It sat in the bottom right corner
+  when nothing was playing.
 - **English movies arrive, and play, in English.** Some downloads carry
   another language first and call themselves only "Dual" or "Dub"; the box
   took them for English. It now turns those copies away, for shows too. A
