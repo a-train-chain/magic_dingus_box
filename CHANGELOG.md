@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list. Both matter most on 2 GB boxes.
 - **The movie services make way for a film sooner.** They are closed at once
   instead of being given two seconds they never managed to use.
+- **The picture no longer freezes for a second or two as a film starts.**
+  The app kept asking the video library where the film was, and now and then
+  the answer came late and the whole screen waited for it.
 - **Movies no longer looks empty when something is offline.** With no
   internet, the VPN down or the movie service still starting, screens said
   there were no movies, or Movies vanished from the menu. Now:

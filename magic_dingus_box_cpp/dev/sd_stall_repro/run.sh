@@ -5,6 +5,7 @@
 #   dev/sd_stall_repro/run.sh                    # this checkout, both scenarios
 #   dev/sd_stall_repro/run.sh --ref origin/main  # GstPlayer from a git ref
 #   dev/sd_stall_repro/run.sh -- 8000 0          # one scenario: read ms, open ms
+#   dev/sd_stall_repro/run.sh --locks            # hold each element's lock instead
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,8 +19,9 @@ SCENARIOS=("15000 0" "6000 6000")
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ref) REF="$2"; shift 2 ;;
+        --locks) SCENARIOS=(locks); shift ;;
         --) shift; SCENARIOS=("$*"); break ;;
-        *) echo "usage: $0 [--ref <git-ref>] [-- <read_ms> <open_ms>]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--ref <git-ref>] [--locks | -- <read_ms> <open_ms>]" >&2; exit 2 ;;
     esac
 done
 
@@ -52,9 +54,26 @@ gst-launch-1.0 -q videotestsrc num-buffers=1800 \
     ! x264enc key-int-max=60 bitrate=3000 speed-preset=ultrafast ! mp4mux name=m \
     ! filesink location=/media/a.mp4 \
     audiotestsrc num-buffers=2600 ! audioconvert ! avenc_aac ! m.
-g++ -std=c++17 -O1 -g -rdynamic -I/build/src -o /build/harness /repro/harness.cpp \
-    /build/src/video/gst_player.cpp \
-    $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0) -ldl -pthread
+build() {  # harness.cpp or lock_hold.cpp
+    g++ -std=c++17 -O1 -g -rdynamic -I/build/src -o /build/harness "/repro/$1" \
+        /build/src/video/gst_player.cpp \
+        $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-app-1.0) -ldl -pthread
+}
+if [[ "$1" == locks ]]; then
+    build lock_hold.cpp
+    echo "=== each element's object lock held for 1 s"
+    /build/harness /media/a.mp4 list 2>/dev/null | grep -v '^\[' | sort -u > /build/names
+    # Five at a time: more, and the CPU rather than the lock slows the loop.
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    xargs -P 5 -I NAME bash -c \
+        '/build/harness /media/a.mp4 "$1" 2>/dev/null | grep "longest loop gap" > "/build/out.$1"' _ NAME \
+        < /build/names || true
+    cat /build/out.*
+    if grep -qv ' ok,' /build/out.*; then echo "RESULT loop-BLOCKED"; exit 1; fi
+    echo "RESULT loop-never-blocked ($(wc -l < /build/names) elements)"
+    exit 0
+fi
+build harness.cpp
 for scenario in "$@"; do
     # shellcheck disable=SC2086  # "read_ms open_ms"
     set -- $scenario

@@ -23,7 +23,6 @@ GstPlayer::GstPlayer()
     , is_paused_(false)
     , duration_(0.0)
     , position_(0.0)
-    , decoder_inspect_frames_(0)
 {
 }
 
@@ -398,43 +397,6 @@ gboolean GstPlayer::bus_call(GstBus* /*bus*/, GstMessage* msg, gpointer data) {
                         player->choose_audio_track(audio_tracks);
                     }
                     player->audio_track_chosen_ = true;
-
-                    // Inspect pipeline to see what decoder is used (only once per pipeline)
-                    if (!player->decoder_inspected_) {
-                        player->decoder_inspected_ = true;
-                        GstIterator* it = gst_bin_iterate_recurse(GST_BIN(player->pipeline_));
-                        GValue item = G_VALUE_INIT;
-                        bool done = false;
-                        while (!done) {
-                            switch (gst_iterator_next(it, &item)) {
-                                case GST_ITERATOR_OK: {
-                                    GstElement* element = GST_ELEMENT(g_value_get_object(&item));
-                                    gchar* name = gst_element_get_name(element);
-                                    GstElementFactory* factory = gst_element_get_factory(element);
-
-                                    if (factory) {
-                                        const gchar* factory_name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
-                                        if (factory_name && (strstr(factory_name, "dec") || strstr(factory_name, "avdec"))) {
-                                            LOG_DEBUG("  Decoder: {} ({})", name, factory_name);
-                                        }
-                                    }
-
-                                    g_free(name);
-                                    g_value_reset(&item);
-                                    break;
-                                }
-                                case GST_ITERATOR_RESYNC:
-                                    gst_iterator_resync(it);
-                                    break;
-                                case GST_ITERATOR_ERROR:
-                                case GST_ITERATOR_DONE:
-                                    done = true;
-                                    break;
-                            }
-                        }
-                        gst_iterator_free(it);
-                    }
-
                 } else if (new_state == GST_STATE_PAUSED) {
                     player->is_paused_ = true;
                 } else if (new_state == GST_STATE_READY || new_state == GST_STATE_NULL) {
@@ -445,14 +407,6 @@ gboolean GstPlayer::bus_call(GstBus* /*bus*/, GstMessage* msg, gpointer data) {
             break;
         }
         
-        case GST_MESSAGE_DURATION_CHANGED: {
-            gint64 duration = 0;
-            if (gst_element_query_duration(player->pipeline_, GST_FORMAT_TIME, &duration)) {
-                player->duration_ = static_cast<double>(duration) / GST_SECOND;
-            }
-            break;
-        }
-
         case GST_MESSAGE_QOS: {
             gint64 jitter;
             gdouble proportion;
@@ -518,7 +472,6 @@ bool GstPlayer::load_file(const std::string& path, double start, double /*end*/,
     // did); the control thread takes the pipeline through NULL as the first
     // step of the load.
     forget_stream();
-    decoder_inspected_ = false;  // Re-inspect decoder for new media
 
     // New stream boundary. The renderer pulls nothing until the control
     // thread has emptied the appsink through NULL for THIS generation
@@ -644,11 +597,10 @@ void GstPlayer::seek(double seconds) {
         deferred_start_.cancel();
     } else if (seek_in_progress_ || has_pending_seek_) {
         base = pending_seek_target_ns_;
-    } else if (control_.busy()) {
-        // The pipeline is the control thread's for now; the last position
-        // this thread saw is the base.
+    } else if (position_known_ || control_.busy()) {
+        // The last position the probe brought back, a frame or two old.
         base = static_cast<gint64>(position_.load() * GST_SECOND);
-    } else if (!gst_element_query_position(pipeline_, GST_FORMAT_TIME, &base)) {
+    } else {
         return;  // can't establish a base position; drop this scrub tick
     }
     gint64 target = base + static_cast<gint64>(seconds * GST_SECOND);
@@ -700,8 +652,10 @@ void GstPlayer::request_seek(gint64 target_ns, GstSeekFlags snap) {
 }
 
 void GstPlayer::fire_seek() {
-    // Never serve a pre-seek position from the per-frame memo.
-    position_query_.invalidate();
+    // The position is the target until the pipeline answers for itself, and
+    // an answer asked for before the seek is dropped (position_probe.h).
+    ++probe_epoch_;
+    position_ = static_cast<double>(pending_seek_target_ns_) / GST_SECOND;
     seek_in_progress_ = true;
     has_pending_seek_ = false;
     // A FLUSH seek out of EOS resumes playback — the stream is no longer
@@ -788,8 +742,8 @@ void GstPlayer::forget_stream() {
     has_error_ = false;
     position_ = 0.0;
     duration_ = 0.0;
-    position_query_.invalidate();
-    duration_query_.invalidate();
+    position_known_ = false;
+    ++probe_epoch_;
 
     // Reset seek-coalescing state so the next stream starts clean — a
     // leftover seek_in_progress_ from the prior file would block its
@@ -818,32 +772,16 @@ double GstPlayer::get_position() const {
     if (auto start = deferred_start_.position_override(); start && !has_error_.load()) {
         return *start;
     }
-    // This frame's update_position() already asked the pipeline.
-    if (position_query_.fresh(QueryCache::now_ns())) return position_;
-    // The control thread is changing the pipeline: ask it nothing.
-    if (control_.busy()) return position_;
-    gint64 pos = 0;
-    if (gst_element_query_position(pipeline_, GST_FORMAT_TIME, &pos)) {
-        return static_cast<double>(pos) / GST_SECOND;
-    }
-    // Position queries fail intermittently during seek/state transitions.
-    // Returning 0 here would feed back into Controller::update_state and
-    // flip state.video_active to false (since should_be_active checks
-    // position > 0), causing the seek bar to disappear during scrubbing
-    // and the renderer to skip frames. Fall back to the last cached
-    // value (mirrors get_duration()'s behavior).
+    // Never asked for here: update_position() keeps it a frame or two behind
+    // the pipeline without waiting for it (position_probe.h). While the
+    // pipeline cannot say, the last answer stands: 0 would flip
+    // state.video_active to false (Controller::update_state checks
+    // position > 0) and hide the seek bar in the middle of a scrub.
     return position_;
 }
 
 double GstPlayer::get_duration() const {
-    if (!initialized_) return 0.0;
-    if (duration_query_.fresh(QueryCache::now_ns())) return duration_;
-    if (control_.busy()) return duration_;
-    gint64 dur = 0;
-    if (gst_element_query_duration(pipeline_, GST_FORMAT_TIME, &dur)) {
-        return static_cast<double>(dur) / GST_SECOND;
-    }
-    return duration_;
+    return initialized_ ? duration_.load() : 0.0;
 }
 
 void GstPlayer::set_tuner_muted(bool muted) {
@@ -1077,53 +1015,7 @@ void GstPlayer::update_state() {
         is_paused_ = (current_state == GST_STATE_PAUSED && !now_playing
                       && !has_error_.load());
 
-        // Log when playback starts (decoder inspection deferred to avoid blocking render loop)
-        if (!was_playing && now_playing) {
-            LOG_DEBUG("Pipeline now playing");
-            decoder_inspect_frames_ = 30; // Inspect after ~30 frames to let decoders settle
-        }
-
-        // Deferred decoder inspection (non-blocking, runs after pipeline has settled)
-        // Guarded by decoder_inspected_ to avoid duplicate inspection (bus_call also inspects)
-        if (decoder_inspect_frames_ > 0 && !decoder_inspected_) {
-            decoder_inspect_frames_--;
-            if (decoder_inspect_frames_ == 0) {
-                decoder_inspected_ = true;
-                GstIterator* it = gst_bin_iterate_recurse(GST_BIN(pipeline_));
-                GValue item = G_VALUE_INIT;
-                bool done = false;
-                while (!done) {
-                    switch (gst_iterator_next(it, &item)) {
-                        case GST_ITERATOR_OK: {
-                            GstElement* element = GST_ELEMENT(g_value_get_object(&item));
-                            gchar* name = gst_element_get_name(element);
-                            GstElementFactory* factory = gst_element_get_factory(element);
-
-                            if (factory) {
-                                const gchar* factory_name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
-                                if (factory_name && (strstr(factory_name, "dec") || strstr(factory_name, "avdec") ||
-                                                   strstr(factory_name, "v4l2") || strstr(factory_name, "omx") ||
-                                                   strstr(factory_name, "mmal"))) {
-                                    LOG_DEBUG("  Decoder: {} ({})", name, factory_name);
-                                }
-                            }
-
-                            g_free(name);
-                            g_value_reset(&item);
-                            break;
-                        }
-                        case GST_ITERATOR_RESYNC:
-                            gst_iterator_resync(it);
-                            break;
-                        case GST_ITERATOR_ERROR:
-                        case GST_ITERATOR_DONE:
-                            done = true;
-                            break;
-                    }
-                }
-                gst_iterator_free(it);
-            }
-        }
+        if (!was_playing && now_playing) LOG_DEBUG("Pipeline now playing");
     }
 
     // Update position/duration periodically — unless a seek this call
@@ -1134,24 +1026,30 @@ void GstPlayer::update_state() {
 
 void GstPlayer::update_position() {
     if (!initialized_ || !pipeline_) return;
+    // Pick up the last answer and leave the next question. Asking here would
+    // wait for any element's lock on the way (position_probe.h).
+    if (const auto reading = probe_.take(probe_epoch_)) {
+        if (reading->position) {
+            position_ = *reading->position;
+            position_known_ = true;
+        }
+        if (reading->duration) duration_ = *reading->duration;
+    }
+    probe_.request(pipeline_ref(), probe_epoch_);
+}
 
-    // Update position and duration — the frame's one real query of each;
-    // the getters reuse these for the rest of the frame (query_cache.h).
-    // A failed query leaves its memo stale so the getters retry.
-    const std::int64_t now = QueryCache::now_ns();
-    gint64 pos, dur;
-    if (gst_element_query_position(pipeline_, GST_FORMAT_TIME, &pos)) {
-        position_ = static_cast<double>(pos) / GST_SECOND;
-        position_query_.store(now);
-    } else {
-        position_query_.invalidate();
+PositionProbe::Reading GstPlayer::ask_position(const std::shared_ptr<void>& target) {
+    // PROBE THREAD.
+    auto* pipeline = static_cast<GstElement*>(target.get());
+    PositionProbe::Reading reading;
+    gint64 value = 0;
+    if (gst_element_query_position(pipeline, GST_FORMAT_TIME, &value)) {
+        reading.position = static_cast<double>(value) / GST_SECOND;
     }
-    if (gst_element_query_duration(pipeline_, GST_FORMAT_TIME, &dur)) {
-        duration_ = static_cast<double>(dur) / GST_SECOND;
-        duration_query_.store(now);
-    } else {
-        duration_query_.invalidate();
+    if (gst_element_query_duration(pipeline, GST_FORMAT_TIME, &value)) {
+        reading.duration = static_cast<double>(value) / GST_SECOND;
     }
+    return reading;
 }
 
 void GstPlayer::set_audio_device(const std::string& pulse_device) {
@@ -1191,6 +1089,7 @@ void GstPlayer::cleanup() {
                       << " s for the pipeline's control thread" << std::endl;
         }
         gst_element_set_state(pipeline_, GST_STATE_NULL);
+        probe_.wait_idle();  // it may still hold a reference
         gst_object_unref(pipeline_);
         pipeline_ = nullptr;
         playbin_ = nullptr;
