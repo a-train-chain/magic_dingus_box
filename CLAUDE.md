@@ -871,6 +871,21 @@ catch-up).
   by the converge once each unit matches the tree — one of them, an empty
   `OnBootSec=` that resets EVERY trigger, stopped the missing-search timer
   for 10 days (2026-10-14).
+- **No grace period on that stop** (`docker stop -t 0`, 2026-12-26): Radarr,
+  Sonarr and Prowlarr had outlasted the old 2 s 24 times out of 24 on
+  magicpi5 and were killed anyway. Services gone 1.0-1.3 s after the script
+  starts, was 3.9-7.4 s. It does not change how fast a film opens; what does
+  is services having been (re)started in the minute before (0.45 s against
+  1.1-2.5 s to the first picture, real films, player run on its own).
+  Freezing them instead (`docker pause`) brings Movies back in under 1 s
+  rather than about 12 s, but keeps their memory resident: that was the
+  original design and it froze films on a 2 GB Pi 4B. Don't bring it back
+  without a full-length film on the TV.
+- **The kiosk's own memory** (`utils/malloc_tuning.h`): two glibc arenas for
+  the whole process (`limit_malloc_arenas()`, first line of `main()`) and
+  `release_free_memory()` on the pipeline control thread after every Stop.
+  Before that 29 per-thread arenas held 234 of the kiosk's 345 MB. The VPN
+  controller's catalog reads do the same (`catalog.release_memory`).
 - **Byparr is the one capped container** (`mem_limit: 700m`,
   `memswap_limit: 1400m` = RAM + swap). Uncapped, its browser ran a 2 GB
   Pi 5 out of memory 15 times in five days (2026-12-17 to 21): every

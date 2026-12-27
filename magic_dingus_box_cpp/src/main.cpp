@@ -84,6 +84,7 @@
 #include "ui/crt_time.h"
 #include "utils/config.h"
 #include "utils/frame_pacing.h"
+#include "utils/malloc_tuning.h"
 #include "utils/path_resolver.h"
 #include "utils/services_env.h"
 #include "utils/stall_report.h"
@@ -171,6 +172,8 @@ static void reload_menu_overlays(platform::InputManager& input) {
 }
 
 int main(int /* argc */, char* /* argv */[]) {
+    utils::limit_malloc_arenas();  // before the first thread
+
     // Local time comes from /etc/localtime, which the web admin changes
     // with timedatectl when the Content Manager reports the owner's zone.
     // A TZ inherited from the unit (services/.env is its EnvironmentFile)

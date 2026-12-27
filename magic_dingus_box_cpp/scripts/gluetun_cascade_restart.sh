@@ -369,13 +369,13 @@ cascade_dependents() {
         targets=(qbittorrent)
         # Enforcement: converge any paused container a prior race
         # revived back to the kiosk's intent. No-op when they're
-        # already stopped. Same 2 s timeout as the pause script.
+        # already stopped. No grace period, like the pause script.
         # Stale-marker risk is bounded: a kiosk crash mid-playback
         # restarts the kiosk (systemd), whose startup safety runs
         # unpause and clears the marker within seconds.
         log "playback pause marker present — re-linking qbittorrent only, enforcing stop of ${PAUSED_CONTAINERS[*]}"
         native_check || return 1
-        docker stop -t 2 "${PAUSED_CONTAINERS[@]}" >/dev/null 2>&1 || true
+        docker stop -t 0 "${PAUSED_CONTAINERS[@]}" >/dev/null 2>&1 || true
     fi
     log "cascading dependents: ${targets[*]}"
     # Two recovery paths needed depending on Gluetun's prior state:

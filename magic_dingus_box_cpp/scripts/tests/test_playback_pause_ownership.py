@@ -92,6 +92,13 @@ class OwnershipTests(unittest.TestCase):
         self.assert_paused()
         self.assertIn('file\ndir\nfile\ndir\n', (self.root / 'sync-log').read_text())
 
+    def test_services_are_closed_without_a_grace_period(self):
+        # On magicpi5 (Dec 2026) Radarr, Sonarr and Prowlarr outlasted a 2 s
+        # grace 24 times out of 24: it only held up the start of the film.
+        self.run_action('pause')
+        stops = [l for l in (self.root / 'log').read_text().splitlines() if l.startswith('stop')]
+        self.assertEqual(stops, ['stop -t 0 mdb_radarr mdb_prowlarr'])
+
     def test_retirement_sync_failure_keeps_retry_without_replaying_cleared_services(self):
         self.run_action('pause')
         (self.root / 'sync-log').write_text('')

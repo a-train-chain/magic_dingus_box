@@ -19,7 +19,7 @@ try:
     from vpn_recovery.catalog import (CatalogStore, FetchResponse, validate_catalog,
                                       eligible_candidates, select_candidate, bounded_history,
                                       fetch_public_catalog, CATALOG_URL, record_failure,
-                                      REPEAT_COUNT_CAP)
+                                      REPEAT_COUNT_CAP, release_memory)
 except ImportError:
     CatalogStore = None
 
@@ -52,6 +52,25 @@ class CatalogTests(unittest.TestCase):
     def write(self, value):
         self.file.write_text(json.dumps(value))
         self.file.chmod(0o640)
+
+    def test_unpacked_file_is_handed_back_after_every_read(self):
+        # The 7.7 MB file covers 24 providers; Python frees it, but glibc keeps
+        # the pages. The controller runs for weeks and sat at 155 MB of a 2 GB
+        # box (magicpi5, 2026-12-26).
+        with patch('vpn_recovery.catalog.release_memory') as release:
+            self.store.load()
+            self.assertEqual(release.call_count, 1)
+            self.assertEqual(self.store.refresh(NOW)['status'], 'updated')
+            self.assertEqual(release.call_count, 2)
+            self.file.write_text('{')
+            with self.assertRaises(ValueError):
+                self.store.load()
+            self.assertEqual(release.call_count, 3)
+
+    def test_release_memory_is_harmless_without_glibc(self):
+        with patch('vpn_recovery.catalog.ctypes.CDLL', side_effect=OSError):
+            release_memory()
+        release_memory()
 
     def test_recorded_fixture_and_candidates(self):
         cat = validate_catalog(self.provider, NOW)

@@ -3,6 +3,7 @@
 #include "decoder_policy.h"
 #include "gst_helpers.h"
 #include "../utils/logger.h"
+#include "../utils/malloc_tuning.h"
 #include <iostream>
 #include <cmath>
 #include <cstdio>
@@ -903,6 +904,9 @@ void GstPlayer::execute(const PipelineCommand& cmd) {
     switch (cmd.op) {
         case PipelineOp::Stop:
             to_null("stop");
+            // The decoder just let go of tens of MB; this thread can spare the
+            // few ms. Not on a load: the next stream wants it straight back.
+            utils::release_free_memory();
             if (!cmd.uri.empty()) {
                 // It superseded a load that never ran: end where the old
                 // synchronous load-then-stop ended (pipeline_control.h).

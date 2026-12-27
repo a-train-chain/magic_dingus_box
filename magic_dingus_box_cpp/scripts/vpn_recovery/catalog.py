@@ -6,7 +6,9 @@ hostnames must not be tried until a necessary, bounded restart loads that file.
 """
 import base64
 import copy
+import ctypes
 from dataclasses import dataclass
+import functools
 import hashlib
 import http.client
 import ipaddress
@@ -345,6 +347,29 @@ def fetch_public_catalog(url, headers, timeout_s, max_bytes):
                 stream.close()
 
 
+def release_memory():
+    """Hand freed pages back to the system; a no-op without glibc.
+
+    Unpacking servers.json (7.7 MB, 24 providers) takes about 50 MB. Python
+    frees it, but glibc keeps the pages, and this process runs for weeks: it
+    sat at 155 MB on a 2 GB box. Costs under a millisecond.
+    """
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError, TypeError):
+        pass
+
+
+def _releases_memory(method):
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        finally:
+            release_memory()  # the unpacked file died with method's frame
+    return wrapper
+
+
 def _read(path, limit):
     with Path(path).open('rb') as stream:
         raw = stream.read(limit+1)
@@ -393,6 +418,7 @@ class CatalogStore:
         catalog = validate_catalog(document.get('protonvpn'), now)
         return raw, document, catalog
 
+    @_releases_memory
     def load(self):
         """Downloaded snapshot only, NOT the loaded catalog of any container."""
         return self._load(self.clock())[2]
@@ -414,6 +440,7 @@ class CatalogStore:
         except (OSError, ValueError, TypeError, RecursionError):
             return {}
 
+    @_releases_memory
     def refresh(self, now, force=False):
         """Fetch outside compose lock; validate/merge again under it. Never restart."""
         if not _finite(now):
